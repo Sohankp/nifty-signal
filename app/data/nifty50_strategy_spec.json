@@ -1,0 +1,1070 @@
+{
+  "meta": {
+    "title": "Nifty 50 deterministic bias + entry rule spec (educational, not financial advice)",
+    "generated": "2026-11-25 IST",
+    "tz": "Asia/Kolkata",
+    "session": "09:15-15:30 IST",
+    "evaluate_on": "closed 5m candles (UI may refresh every 2-3 min; triggers only fire on a CLOSED candle; states may use the forming candle's last price but mark them provisional)",
+    "signal_values": [
+      "Bullish",
+      "Bearish",
+      "Neutral",
+      "NA"
+    ],
+    "NA_meaning": "strategy not active/computable now (outside its time window, missing data). NA is excluded from the vote denominator.",
+    "layers": {
+      "Bias": "emits state every evaluation",
+      "Entry": "emits trigger (bool + direction) on a closed candle",
+      "Both": "emits both"
+    },
+    "warning": "Most published India backtests of these single setups are negative after costs (see sources). Treat as a signal/paper-trading framework and validate with your own cost-inclusive backtests."
+  },
+  "definitions": {
+    "tf": "5m=primary signal frame; 15m=confirmation; 60m=resampled from 5m; D=daily",
+    "vwap": "session VWAP from 09:15: cumsum(typical_price*vol)/cumsum(vol), typical=(H+L+C)/3. Index has no volume -> use near-month NIFTY future.",
+    "rvol5": "volume of last closed 5m bar / mean volume of the same time slot over previous 10 sessions (fallback: SMA20 of 5m volume)",
+    "atr14_5m": "ATR(14) on 5m, Wilder",
+    "atr14_d": "ATR(14) on daily, Wilder",
+    "body_pct": "abs(close-open)/(high-low) of the candle, 0 if high==low",
+    "orh30_orl30": "high/low of the six 5m candles 09:15-09:45 (orh15/orl15 = first three)",
+    "pdh_pdl_pdc": "previous session high / low / close (adjust for corporate actions)",
+    "cpr": "P=(H+L+C)/3; BC0=(H+L)/2; TC0=2P-BC0; TC=max(TC0,BC0); BC=min(TC0,BC0); width_pct=(TC-BC)/P*100; narrow if width_pct<=p20 of last 60 sessions, wide if >=p80 (Chartink-style fixed alt: narrow<0.15%). R1=2P-L, S1=2P-H from previous day.",
+    "supertrend": "Supertrend(period=10, multiplier=3) on ATR(10); dir=up if close>line",
+    "adx14": "Wilder ADX(14)",
+    "swing": "fractal pivot n=2 (high higher than 2 bars each side)",
+    "rs_nifty": "stock %chg vs prev close minus NIFTY near-month future %chg vs prev close",
+    "iv_rank": "(IV_now-min252)/(max252-min252)*100 on daily ATM IV (nearest expiry >=7 days out, strike nearest forward). Needs >=60 stored sessions; proxy before that: percentile of 20d HV; Nifty: India VIX rank.",
+    "dte": "calendar days to expiry of the chosen contract"
+  },
+  "strategies": [
+    {
+      "id": "orb30_filtered",
+      "name": "Opening Range Breakout (30m) with trend, VWAP and volume filters",
+      "layer": "Both",
+      "view": "directional",
+      "timeframes": [
+        "5m",
+        "15m"
+      ],
+      "active_window": "09:45-11:30 for triggers; state persists to 14:30",
+      "bullish": [
+        "now>=09:45",
+        "5m close > orh30",
+        "body_pct>=0.60",
+        "rvol5>=1.5",
+        "5m close > vwap",
+        "15m EMA50 > EMA200 and 15m close > both",
+        "0.3*atr14_d <= (orh30-orl30) <= 1.0*atr14_d",
+        "NIFTY future close > its own VWAP"
+      ],
+      "bearish": [
+        "now>=09:45",
+        "5m close < orl30",
+        "body_pct>=0.60",
+        "rvol5>=1.5",
+        "5m close < vwap",
+        "15m EMA50 < EMA200 and 15m close < both",
+        "same OR width band",
+        "NIFTY future close < its own VWAP"
+      ],
+      "state_rule": "Bullish while last close > orh30 and > vwap after a qualified break; Bearish mirror",
+      "trigger_rule": "first closed 5m candle meeting all bullish (or bearish) conditions; one trigger per direction per day",
+      "neutral_when": [
+        "price inside [orl30, orh30]",
+        "break without rvol5>=1.5 or body_pct>=0.60",
+        "OR width outside band",
+        "before 09:45 (use NA)"
+      ],
+      "options": {
+        "bullish": "Long Call ATM/1-ITM; Bull Call Spread if iv_rank>50",
+        "bearish": "Long Put ATM/1-ITM; Bear Put Spread if iv_rank>50"
+      },
+      "filters": [
+        "rvol5",
+        "15m EMA50/200 trend",
+        "NIFTY alignment",
+        "time 09:45-11:30"
+      ],
+      "invalidation": "5m close back inside the opening range (exit rule used in the StrikeATM test)",
+      "reason": {
+        "bullish": "Close {close} > 30m ORH {orh30} on {rvol}x vol, above VWAP {vwap}, 15m EMA50>200",
+        "bearish": "Close {close} < 30m ORL {orl30} on {rvol}x vol, below VWAP {vwap}, 15m EMA50<200",
+        "neutral": "Inside 30m range {orl30}-{orh30}"
+      },
+      "data": [
+        "OHLCV 5m/15m",
+        "NIFTY future 5m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://datapointx.com/research/in/orb-strategy-guide-tested/",
+        "https://strikeatm.com/backtest-lab/nifty-opening-range-breakout",
+        "https://www.quantsapp.com/backtesting/strategies/orb-15min-pct-stop-one-trade",
+        "https://intradaylab.com/blog/nifty-first-15-minute-candle-analysis"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:30"
+        ],
+        "trigger_window": [
+          "09:45",
+          "11:30"
+        ],
+        "or_bars": 6,
+        "body_min": 0.6,
+        "rvol_min": 1.5,
+        "ema_fast": 50,
+        "ema_slow": 200,
+        "or_width_atr_min": 0.3,
+        "or_width_atr_max": 1.0
+      }
+    },
+    {
+      "id": "vwap_pullback",
+      "name": "VWAP trend-pullback with higher-timeframe trend",
+      "layer": "Both",
+      "view": "directional",
+      "timeframes": [
+        "5m",
+        "15m"
+      ],
+      "active_window": "09:45-14:30",
+      "bullish": [
+        "15m EMA21 > EMA50 and 15m close > EMA50",
+        "5m close > vwap",
+        "vwap - vwap[6 bars ago] > 0",
+        "count(close>vwap over last 12 bars) >= 10"
+      ],
+      "bearish": [
+        "15m EMA21 < EMA50 and 15m close < EMA50",
+        "5m close < vwap",
+        "vwap - vwap[6 bars ago] < 0",
+        "count(close<vwap over last 12 bars) >= 10"
+      ],
+      "state_rule": "all four conditions true",
+      "trigger_rule": "state true AND within last 3 bars low <= vwap + 0.15*atr14_5m AND current closed bar close > vwap AND close > open AND rvol5>=1.0 (mirror for bearish: high >= vwap - 0.15*atr14_5m, close < vwap, close < open)",
+      "neutral_when": [
+        "3 or more VWAP crosses in last 12 bars (chop)",
+        "15m trend disagrees with side of VWAP",
+        "vwap slope flat (abs(vwap-vwap[6])/vwap < 0.02%)"
+      ],
+      "options": {
+        "bullish": "Long Call ATM/1-ITM",
+        "bearish": "Long Put ATM/1-ITM"
+      },
+      "filters": [
+        "15m trend",
+        "rvol5>=1.0 on trigger bar",
+        "avoid 11:30-13:30 unless rvol5>=2"
+      ],
+      "invalidation": "5m close beyond VWAP against the position (below vwap for long) with body_pct>=0.5",
+      "reason": {
+        "bullish": "Pullback held VWAP {vwap}; close {close}; 15m EMA21>EMA50; {n}/12 closes above VWAP",
+        "bearish": "Rally rejected at VWAP {vwap}; close {close}; 15m EMA21<EMA50; {n}/12 closes below VWAP",
+        "neutral": "{crosses} VWAP crosses in 12 bars - chop"
+      },
+      "data": [
+        "OHLCV 5m/15m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://leadfinn.co/strategies/popular-trading-strategies-backtest"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:30"
+        ],
+        "ema_fast": 21,
+        "ema_slow": 50,
+        "slope_bars": 6,
+        "accept_bars": 12,
+        "accept_min": 10,
+        "touch_atr": 0.15,
+        "touch_lookback": 3,
+        "rvol_min": 1.0,
+        "chop_crosses": 3,
+        "flat_slope_pct": 0.02,
+        "midday": [
+          "11:30",
+          "13:30"
+        ],
+        "midday_rvol_min": 2.0,
+        "invalid_body_min": 0.5
+      }
+    },
+    {
+      "id": "supertrend_mtf",
+      "name": "Supertrend (10,3) multi-timeframe with ADX gate",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "5m",
+        "15m"
+      ],
+      "active_window": "09:45-15:00",
+      "bullish": [
+        "Supertrend(10,3) 15m dir up",
+        "Supertrend(10,3) 5m dir up",
+        "ADX14 (15m) >= 20"
+      ],
+      "bearish": [
+        "Supertrend(10,3) 15m dir down",
+        "Supertrend(10,3) 5m dir down",
+        "ADX14 (15m) >= 20"
+      ],
+      "state_rule": "all conditions true",
+      "trigger_rule": "optional: 5m Supertrend re-flips in 15m direction within last 2 bars (pullback re-entry); not part of the default Entry set",
+      "neutral_when": [
+        "ADX14(15m) < 20",
+        "5m and 15m Supertrend disagree"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "ADX",
+        "15m agreement"
+      ],
+      "invalidation": "15m Supertrend flips",
+      "reason": {
+        "bullish": "Supertrend up on 15m ({st15}) and 5m ({st5}); ADX {adx}",
+        "bearish": "Supertrend down on 15m ({st15}) and 5m ({st5}); ADX {adx}",
+        "neutral": "Supertrend frames disagree or ADX {adx} < 20"
+      },
+      "data": [
+        "OHLC 5m/15m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://www.algrow.biz/fact-check/strategy/nifty-3-min-supertrend-flip-breakout-option-buying-backtest",
+        "https://leadfinn.co/strategies/popular-trading-strategies-backtest"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "15:00"
+        ],
+        "period": 10,
+        "multiplier": 3.0,
+        "adx_period": 14,
+        "adx_min": 20
+      }
+    },
+    {
+      "id": "ema_cross_filtered",
+      "name": "EMA 9/21 crossover with ADX, 200-EMA and volume filters",
+      "layer": "Both",
+      "view": "directional",
+      "timeframes": [
+        "15m",
+        "5m"
+      ],
+      "active_window": "09:45-14:30",
+      "bullish": [
+        "15m EMA9 > EMA21",
+        "15m close > EMA200",
+        "ADX14(15m) >= 20",
+        "(EMA9-EMA21)/close >= 0.05%"
+      ],
+      "bearish": [
+        "15m EMA9 < EMA21",
+        "15m close < EMA200",
+        "ADX14(15m) >= 20",
+        "(EMA21-EMA9)/close >= 0.05%"
+      ],
+      "state_rule": "all conditions true",
+      "trigger_rule": "state true AND the 9/21 cross happened within last 3 closed 15m bars AND the cross bar rvol15>=1.2 AND 5m close on trigger side of vwap",
+      "neutral_when": [
+        "ADX14(15m) < 20",
+        "EMAs within 0.05% of each other",
+        "cross against the 200-EMA side"
+      ],
+      "options": {
+        "bullish": "Long Call; Bull Call Spread if iv_rank>50",
+        "bearish": "Long Put; Bear Put Spread if iv_rank>50"
+      },
+      "filters": [
+        "ADX",
+        "200 EMA",
+        "volume on cross bar"
+      ],
+      "invalidation": "Do NOT exit on the reverse crossover (TickerPulse test: reverse-cross exits lost); use ATR trail / time exit",
+      "reason": {
+        "bullish": "15m EMA9 {e9} crossed above EMA21 {e21}; ADX {adx}; above EMA200",
+        "bearish": "15m EMA9 {e9} crossed below EMA21 {e21}; ADX {adx}; below EMA200",
+        "neutral": "EMA9/21 flat or ADX {adx} < 20"
+      },
+      "data": [
+        "OHLCV 15m (>=200 bars warm-up)"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://www.tickerpulse.in/article/9-21-ema-crossover-nifty-data-tested",
+        "https://leadfinn.co/strategies/popular-trading-strategies-backtest"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:30"
+        ],
+        "fast": 9,
+        "slow": 21,
+        "trend": 200,
+        "adx_period": 14,
+        "adx_min": 20,
+        "min_sep_pct": 0.05,
+        "cross_lookback": 3,
+        "cross_rvol_min": 1.2
+      }
+    },
+    {
+      "id": "cpr_pivot",
+      "name": "CPR and pivot bias (pullback to TC/BC, R1/S1 break)",
+      "layer": "Both",
+      "view": "directional",
+      "timeframes": [
+        "5m",
+        "D levels"
+      ],
+      "active_window": "09:20-14:30",
+      "bullish": [
+        "day open > TC and 5m close > TC and 5m close > P",
+        "CPR not wide (width_pct < p80)",
+        "narrow CPR (<=p20) upgrades to 'trend-day candidate' (label only)"
+      ],
+      "bearish": [
+        "day open < BC and 5m close < BC and 5m close < P",
+        "CPR not wide",
+        "narrow CPR upgrades label"
+      ],
+      "state_rule": "all bullish (or bearish) conditions true",
+      "trigger_rule": "(a) pullback: bar low <= TC*1.001 and close > TC and close > open [mirror: high >= BC*0.999 and close < BC and close < open]; OR (b) 5m close > R1 with rvol5>=1.5 [mirror: close < S1]",
+      "neutral_when": [
+        "close between BC and TC (range-trade zone)",
+        "wide CPR (>=p80) and price not at an edge",
+        "day open on one side but price back inside CPR"
+      ],
+      "options": {
+        "bullish": "Long Call ATM/1-ITM",
+        "bearish": "Long Put ATM/1-ITM"
+      },
+      "filters": [
+        "CPR width percentile",
+        "rvol5 on R1/S1 break",
+        "Varsity prefers pullbacks over range trades"
+      ],
+      "invalidation": "5m close back inside CPR",
+      "reason": {
+        "bullish": "Price {close} above TC {tc}, CPR width {w}% ({narrow_or_normal})",
+        "bearish": "Price {close} below BC {bc}, CPR width {w}% ({narrow_or_normal})",
+        "neutral": "Price inside CPR {bc}-{tc}"
+      },
+      "data": [
+        "Daily OHLC (60 sessions)",
+        "OHLC 5m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://zerodha.com/varsity/chapter/the-central-pivot-range/",
+        "https://mrchartist.com/learn/scans/narrow-cpr-trend-day-candidates"
+      ],
+      "params": {
+        "window": [
+          "09:20",
+          "14:30"
+        ],
+        "pct_lookback": 60,
+        "narrow_pct": 20,
+        "wide_pct": 80,
+        "touch_tol": 0.001,
+        "rvol_min": 1.5,
+        "fixed_narrow_width_pct": 0.15
+      }
+    },
+    {
+      "id": "pdh_pdl_breakout",
+      "name": "Previous-day high/low breakout with daily trend and volume",
+      "layer": "Entry",
+      "view": "directional",
+      "timeframes": [
+        "15m",
+        "5m",
+        "D"
+      ],
+      "active_window": "09:45-13:30",
+      "bullish": [
+        "15m close > pdh",
+        "rvol5>=1.5 on the breakout bar",
+        "5m close > vwap",
+        "daily close > EMA20 and EMA20 > EMA50",
+        "(close - day_open) < 1.0*atr14_d (not exhausted)",
+        "if day_open > pdh: require retest (5m low within 0.15*atr14_5m of pdh, then close > pdh)"
+      ],
+      "bearish": [
+        "15m close < pdl",
+        "rvol5>=1.5",
+        "5m close < vwap",
+        "daily close < EMA20 and EMA20 < EMA50",
+        "(day_open - close) < 1.0*atr14_d",
+        "if day_open < pdl: require retest"
+      ],
+      "state_rule": "Bullish if price > pdh and conditions hold; Bearish mirror",
+      "trigger_rule": "first qualified close beyond pdh/pdl",
+      "neutral_when": [
+        "price between pdl and pdh",
+        "breakout on rvol5<1.5",
+        "already moved >1.0 ATR(D) from open"
+      ],
+      "options": {
+        "bullish": "Long Call 1-ITM/ATM",
+        "bearish": "Long Put 1-ITM/ATM"
+      },
+      "filters": [
+        "daily trend",
+        "rvol",
+        "VWAP",
+        "retest if gapped through level"
+      ],
+      "invalidation": "15m close back inside prior day range",
+      "reason": {
+        "bullish": "15m close {close} > PDH {pdh} on {rvol}x vol; daily trend up",
+        "bearish": "15m close {close} < PDL {pdl} on {rvol}x vol; daily trend down",
+        "neutral": "Inside prior day range {pdl}-{pdh}"
+      },
+      "data": [
+        "Daily OHLC",
+        "OHLCV 5m/15m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://leadfinn.co/strategies/previous-day-high-low-breakout-strategy",
+        "https://www.quantsapp.com/backtesting/strategies/pdh-pdl-breakout-futures-and-option-buy"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "13:30"
+        ],
+        "rvol_min": 1.5,
+        "ema_fast": 20,
+        "ema_slow": 50,
+        "max_move_atr": 1.0,
+        "retest_atr": 0.15
+      }
+    },
+    {
+      "id": "oi_buildup_futures",
+      "name": "Futures price + OI buildup (long/short buildup, covering, unwinding)",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "intraday vs prev close",
+        "last 30m"
+      ],
+      "active_window": "09:45-15:00; combine near+next month OI in the last 5 sessions before monthly expiry (rollover)",
+      "bullish": [
+        "day price chg vs pdc >= +0.7%",
+        "day OI chg vs previous-day closing OI >= +5%",
+        "last 30m: price up and OI chg >= 0"
+      ],
+      "bearish": [
+        "day price chg <= -0.7%",
+        "day OI chg >= +5%",
+        "last 30m: price down and OI chg >= 0"
+      ],
+      "state_rule": "all conditions true (long buildup = Bullish, short buildup = Bearish)",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "price up with OI down (short covering) - label it, do not vote Bullish",
+        "price down with OI down (long unwinding)",
+        "below thresholds",
+        "abnormally high OI with a very fast move (Varsity: euphoria/leverage risk)"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "thresholds are tunable assumptions (published example 0.5% / 3% is for index futures, stocks need larger)",
+        "rollover adjustment"
+      ],
+      "invalidation": "OI turns down while price continues (covering/unwinding)",
+      "reason": {
+        "bullish": "Long buildup: price {pchg}% with OI {oichg}%",
+        "bearish": "Short buildup: price {pchg}% with OI +{oichg}%",
+        "neutral": "{label}: price {pchg}%, OI {oichg}%"
+      },
+      "data": [
+        "Near+next month stock future price and OI (intraday)"
+      ],
+      "needs_oi": true,
+      "evidence": [
+        "https://zerodha.com/varsity/chapter/open-interest/",
+        "https://quantpower.tech/oi-buildup-analysis"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "15:00"
+        ],
+        "price_chg_min_pct": 0.7,
+        "oi_chg_min_pct": 5.0,
+        "recent_bars": 6,
+        "rollover_days": 5
+      }
+    },
+    {
+      "id": "option_chain_walls_pcr",
+      "name": "Option-chain OI walls and PCR (stock and Nifty)",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "snapshot every 2-3 min"
+      ],
+      "active_window": "09:45-14:30; NA on Nifty weekly expiry day and stock monthly expiry day",
+      "bullish": [
+        "spot > support_wall (strike with max put OI within +/-5% of spot; Nifty +/-3%)",
+        "resistance_wall - spot >= 0.75*atr14_d",
+        "dPutOI(ATM+/-3 strikes since 09:30) >= 1.25*dCallOI(same strikes) and dPutOI>0",
+        "0.9 <= pcr_oi <= 1.3 and pcr_oi > pcr_oi at 09:30"
+      ],
+      "bearish": [
+        "spot < resistance_wall (max call OI strike)",
+        "spot - support_wall >= 0.75*atr14_d",
+        "dCallOI >= 1.25*dPutOI and dCallOI>0",
+        "0.7 <= pcr_oi <= 1.1 and pcr_oi < pcr_oi at 09:30"
+      ],
+      "state_rule": "all conditions true; pcr_oi = total put OI / total call OI of the chain",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "pcr_oi > 1.3 or < 0.7 (contrarian extremes per Varsity/Z-Connect: treat as stretched, not directional)",
+        "less than 0.5*atr14_d room to the wall",
+        "mixed OI change"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread (short strike near resistance_wall)",
+        "bearish": "Long Put / Bear Put Spread (short strike near support_wall)"
+      },
+      "filters": [
+        "thresholds are assumptions to calibrate",
+        "PCR is unreliable on expiry day"
+      ],
+      "invalidation": "wall breached by a 15m close",
+      "reason": {
+        "bullish": "Spot {spot} above put wall {support_wall}; call wall {resistance_wall}; PCR {pcr} rising; put OI adds {dp} vs call {dc}",
+        "bearish": "Spot {spot} below call wall {resistance_wall}; put wall {support_wall}; PCR {pcr} falling",
+        "neutral": "PCR {pcr} extreme or no room to wall"
+      },
+      "data": [
+        "Option chain with OI per strike (snapshots)"
+      ],
+      "needs_oi": true,
+      "evidence": [
+        "https://zerodha.com/varsity/chapter/max-pain-pcr-ratio/",
+        "https://zerodha.com/z-connect/general/open-interest-maxpain-put-call-ratiopcr",
+        "https://elitealgo.in/nifty-pcr-why-the-0-7-and-1-3-rulebook-breaks-on-expiry-day/"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:30"
+        ],
+        "wall_range_pct": 5.0,
+        "wall_range_pct_index": 3.0,
+        "room_atr": 0.75,
+        "neutral_room_atr": 0.5,
+        "atm_strikes": 3,
+        "doi_ratio": 1.25,
+        "bull_pcr": [
+          0.9,
+          1.3
+        ],
+        "bear_pcr": [
+          0.7,
+          1.1
+        ],
+        "pcr_extreme": [
+          0.7,
+          1.3
+        ],
+        "baseline_time": "09:30"
+      }
+    },
+    {
+      "id": "mtf_structure",
+      "name": "Multi-timeframe trend and market structure (D / 60m / 15m)",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "D",
+        "60m",
+        "15m"
+      ],
+      "active_window": "all day",
+      "bullish": [
+        "Daily: close > EMA20 > EMA50",
+        "60m: close > EMA21 and last two confirmed swings are HH and HL",
+        "15m: close > EMA21 and close > EMA50"
+      ],
+      "bearish": [
+        "Daily: close < EMA20 < EMA50",
+        "60m: close < EMA21 and last two swings LH and LL",
+        "15m: close < EMA21 and close < EMA50"
+      ],
+      "state_rule": "all three frames agree",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "any frame disagrees"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "swing = fractal n=2"
+      ],
+      "invalidation": "60m close beyond last opposite swing",
+      "reason": {
+        "bullish": "D, 60m, 15m all up (D close>EMA20>EMA50; 60m HH/HL)",
+        "bearish": "D, 60m, 15m all down (60m LH/LL)",
+        "neutral": "Frames disagree: D {d}, 60m {h}, 15m {m}"
+      },
+      "data": [
+        "Daily + intraday OHLC"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "No standalone India backtest found; component trend rule (50/200 EMA) appears in the DataPointX ORB test"
+      ],
+      "params": {
+        "window": [
+          "09:15",
+          "15:30"
+        ],
+        "d_ema_fast": 20,
+        "d_ema_slow": 50,
+        "h_ema": 21,
+        "m_ema_fast": 21,
+        "m_ema_slow": 50,
+        "fractal_n": 2
+      }
+    },
+    {
+      "id": "rel_strength",
+      "name": "Relative strength vs Nifty and sector alignment",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "5m"
+      ],
+      "active_window": "09:30-15:00",
+      "bullish": [
+        "rs_nifty >= +0.3%",
+        "stock 5m close > its vwap",
+        "NIFTY future close > its vwap",
+        "sector index %chg vs prev close > 0 and above its own vwap/open"
+      ],
+      "bearish": [
+        "rs_nifty <= -0.3%",
+        "stock close < vwap",
+        "NIFTY future close < its vwap",
+        "sector index %chg < 0"
+      ],
+      "state_rule": "all conditions true",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "abs(rs_nifty) < 0.3%",
+        "stock and NIFTY move in opposite directions by more than 0.2% each (decoupled)",
+        "sector index unavailable -> drop that condition and flag"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "Nifty-index variant: breadth = % of Nifty 50 stocks above VWAP; Bullish >= 65%, Bearish <= 35% (assumption)"
+      ],
+      "invalidation": "rs_nifty crosses zero",
+      "reason": {
+        "bullish": "{sym} {chg}% vs Nifty {nchg}% (RS {rs}%), sector {sector} {schg}%",
+        "bearish": "{sym} {chg}% vs Nifty {nchg}% (RS {rs}%), sector {sector} {schg}%",
+        "neutral": "{sym} not aligned with Nifty/sector"
+      },
+      "data": [
+        "Nifty future 5m",
+        "NSE sector index 5m (Nifty Bank, IT, Auto, ...)"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "No published backtest found; rule is a common alignment filter"
+      ],
+      "params": {
+        "window": [
+          "09:30",
+          "15:00"
+        ],
+        "rs_min_pct": 0.3,
+        "decouple_pct": 0.2,
+        "breadth_bull_pct": 65,
+        "breadth_bear_pct": 35
+      }
+    },
+    {
+      "id": "fvg_pullback",
+      "name": "Fair Value Gap (3-candle imbalance) pullback in trend direction",
+      "layer": "Entry",
+      "view": "directional",
+      "timeframes": [
+        "5m",
+        "15m trend"
+      ],
+      "active_window": "09:45-14:30",
+      "bullish": [
+        "bullish FVG on closed 5m bars within last 20 bars: low[i] > high[i-2]",
+        "gap size = low[i]-high[i-2] >= 0.25*atr14_5m",
+        "displacement bar i-1: close>open, body_pct>=0.60, rvol5>=1.3",
+        "15m close > EMA21 > EMA50",
+        "5m close > vwap",
+        "zone unfilled: no 5m close below high[i-2] since formation"
+      ],
+      "bearish": [
+        "bearish FVG: high[i] < low[i-2]",
+        "gap size >= 0.25*atr14_5m",
+        "displacement bar close<open, body_pct>=0.60, rvol5>=1.3",
+        "15m close < EMA21 < EMA50",
+        "5m close < vwap",
+        "zone unfilled: no 5m close above low[i-2]"
+      ],
+      "state_rule": "unfilled zone exists and trend/vwap conditions hold",
+      "trigger_rule": "current closed bar low <= zone_top AND close >= CE (=(zone_top+zone_bottom)/2) AND close>open (mirror for bearish)",
+      "neutral_when": [
+        "no valid zone",
+        "zone older than 20 bars (100 min)",
+        "zone filled (close beyond far edge)",
+        "trend frames disagree"
+      ],
+      "options": {
+        "bullish": "Long Call ATM/1-ITM",
+        "bearish": "Long Put ATM/1-ITM"
+      },
+      "filters": [
+        "HTF trend",
+        "displacement volume",
+        "ICT concept: popular but little formal India validation"
+      ],
+      "invalidation": "5m close beyond the far edge of the zone",
+      "reason": {
+        "bullish": "Bullish FVG {bottom}-{top} on 5m, retest held above CE {ce}; 15m trend up",
+        "bearish": "Bearish FVG {bottom}-{top} on 5m, retest rejected below CE {ce}; 15m trend down",
+        "neutral": "No valid unfilled FVG"
+      },
+      "data": [
+        "OHLCV 5m/15m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://fairvaluegaps.com/bullish/",
+        "https://kagels-trading.com/blog/fair-value-gap/",
+        "https://altfins.com/knowledge-base/fair-value-gap-fvg-explained-how-to-spot-and-trade-imbalances-in-crypto/",
+        "No India intraday backtest found"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:30"
+        ],
+        "lookback": 20,
+        "min_gap_atr": 0.25,
+        "body_min": 0.6,
+        "rvol_min": 1.3,
+        "ema_fast": 21,
+        "ema_slow": 50
+      }
+    },
+    {
+      "id": "squeeze_expansion",
+      "name": "Volatility squeeze / NR7 / inside-day expansion",
+      "layer": "Entry",
+      "view": "volatile (direction from breakout)",
+      "timeframes": [
+        "D setup",
+        "15m trigger"
+      ],
+      "active_window": "09:45-14:00",
+      "bullish": [
+        "setup: daily NR7 (yesterday's range is the narrowest of the last 7 sessions) OR inside day yesterday OR 15m Bollinger(20,2) bandwidth <= p10 of last 100 15m bars",
+        "15m close > upper Bollinger(20,2)",
+        "15m volume >= 1.5 * SMA20(volume)",
+        "5m close > vwap"
+      ],
+      "bearish": [
+        "same setup",
+        "15m close < lower Bollinger(20,2)",
+        "15m volume >= 1.5 * SMA20",
+        "5m close < vwap"
+      ],
+      "state_rule": "Bullish/Bearish only after the break; before it the state is Neutral with label 'Squeeze - awaiting break'",
+      "trigger_rule": "first qualified 15m close outside the band while setup active",
+      "neutral_when": [
+        "setup active but no break (label: volatile, awaiting break)",
+        "break on low volume",
+        "no setup"
+      ],
+      "options": {
+        "bullish": "Long Call",
+        "bearish": "Long Put",
+        "volatile_no_direction": "Long Straddle (Nifty index only) only if iv_rank<=30 and a known event is ahead; avoid single-stock straddles (liquidity, IV crush)"
+      },
+      "filters": [
+        "IV rank low for straddle",
+        "volume expansion"
+      ],
+      "invalidation": "15m close back inside the bands",
+      "reason": {
+        "bullish": "Squeeze ({setup}) broke up: 15m close {close} > upper band {ub} on {rvol}x vol",
+        "bearish": "Squeeze ({setup}) broke down: 15m close {close} < lower band {lb} on {rvol}x vol",
+        "neutral": "Squeeze ({setup}) - awaiting break"
+      },
+      "data": [
+        "Daily + 15m OHLCV",
+        "IV rank for straddle"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://leadfinn.co/strategies/nr7-strategy",
+        "https://bethepuck.com/guides/crabel-nr7/"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "14:00"
+        ],
+        "nr": 7,
+        "bb_period": 20,
+        "bb_std": 2.0,
+        "bw_pct": 10,
+        "bw_lookback": 100,
+        "vol_mult": 1.5,
+        "vol_sma": 20
+      }
+    },
+    {
+      "id": "gap_first_candle",
+      "name": "Opening gap and first 15-minute candle (gap-and-go vs gap-fill)",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "15m"
+      ],
+      "active_window": "09:30-11:30 only; NA afterwards",
+      "bullish": [
+        "gap_pct=(open-pdc)/pdc >= +0.5%",
+        "first 15m candle bullish and close in top 30% of its range",
+        "first 15m low > pdc (gap not filled)",
+        "15m volume >= 2x average first-15m volume of last 10 sessions",
+        "5m close > vwap"
+      ],
+      "bearish": [
+        "gap_pct <= -0.5%",
+        "first 15m candle bearish, close in bottom 30% of range",
+        "first 15m high < pdc",
+        "15m volume >= 2x average",
+        "5m close < vwap"
+      ],
+      "state_rule": "all conditions true",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "abs(gap_pct) <= 0.3% (small gaps fill most often)",
+        "gap fails: first 15m closes back through the gap midpoint",
+        "gap-up with first candle bearish or gap-down with first candle bullish"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "volume",
+        "VWAP",
+        "skip if results/news-driven gap (use event filter)"
+      ],
+      "invalidation": "price re-enters the gap and closes beyond the gap midpoint",
+      "reason": {
+        "bullish": "Gap +{gap}% held; 15m candle closed top 30% on {rvol}x vol",
+        "bearish": "Gap {gap}% held; 15m candle closed bottom 30% on {rvol}x vol",
+        "neutral": "Gap {gap}% small or failed"
+      },
+      "data": [
+        "Prev close",
+        "OHLCV 5m/15m (+10 sessions first-15m volume)"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://intradaylab.com/blog/nifty-first-15-minute-candle-analysis",
+        "https://indiquant.ai/blog/gap-fade-nifty",
+        "https://truetrend.cloud/blog/do-gaps-fill-nifty-banknifty-data"
+      ],
+      "params": {
+        "window": [
+          "09:30",
+          "11:30"
+        ],
+        "gap_min_pct": 0.5,
+        "small_gap_pct": 0.3,
+        "close_zone": 0.3,
+        "vol_mult": 2.0,
+        "vol_lookback": 10
+      }
+    },
+    {
+      "id": "momentum_rsi_macd",
+      "name": "Momentum confirmation: RSI(14) + MACD(12,26,9) on 15m",
+      "layer": "Bias",
+      "view": "directional",
+      "timeframes": [
+        "15m"
+      ],
+      "active_window": "09:45-15:00",
+      "bullish": [
+        "RSI14 between 55 and 72",
+        "RSI14 > RSI14[3 bars ago]",
+        "MACD line > signal and histogram > 0 and histogram > histogram[1]",
+        "15m close > EMA21"
+      ],
+      "bearish": [
+        "RSI14 between 28 and 45",
+        "RSI14 < RSI14[3 bars ago]",
+        "MACD < signal and histogram < 0 and histogram < histogram[1]",
+        "15m close < EMA21"
+      ],
+      "state_rule": "all conditions true",
+      "trigger_rule": "none",
+      "neutral_when": [
+        "RSI 45-55",
+        "RSI > 72 or < 28 (stretched: do not chase)",
+        "RSI and MACD disagree"
+      ],
+      "options": {
+        "bullish": "Long Call / Bull Call Spread",
+        "bearish": "Long Put / Bear Put Spread"
+      },
+      "filters": [
+        "momentum is a filter, never a standalone trigger (standalone MACD cross lost in the LeadFinn test)"
+      ],
+      "invalidation": "MACD histogram changes sign",
+      "reason": {
+        "bullish": "RSI {rsi} rising, MACD hist {hist} > 0 and growing",
+        "bearish": "RSI {rsi} falling, MACD hist {hist} < 0 and falling",
+        "neutral": "RSI {rsi} neutral/stretched or MACD disagrees"
+      },
+      "data": [
+        "OHLC 15m"
+      ],
+      "needs_oi": false,
+      "evidence": [
+        "https://leadfinn.co/strategies/popular-trading-strategies-backtest"
+      ],
+      "params": {
+        "window": [
+          "09:45",
+          "15:00"
+        ],
+        "rsi_period": 14,
+        "bull_rsi": [
+          55,
+          72
+        ],
+        "bear_rsi": [
+          28,
+          45
+        ],
+        "rsi_lookback": 3,
+        "macd": [
+          12,
+          26,
+          9
+        ],
+        "ema": 21
+      }
+    }
+  ],
+  "bias_layer": {
+    "voters": "all 14 strategies emit a state; NA excluded",
+    "min_active": 9,
+    "green": "bull/n_active >= 0.70 and bear/n_active <= 0.10",
+    "red": "bear/n_active >= 0.70 and bull/n_active <= 0.10",
+    "grey": "otherwise or n_active < 9",
+    "ui": "show vote count (e.g. 11/14), color by rule; a separate ENTRY badge appears only when entry_possible() is true - color alone never implies entry",
+    "params": {
+      "min_active": 9,
+      "green_bull_pct": 0.7,
+      "max_opposing_pct": 0.1
+    }
+  },
+  "entry_layer": {
+    "entry_triggers": [
+      "orb30_filtered",
+      "vwap_pullback",
+      "ema_cross_filtered",
+      "cpr_pivot",
+      "pdh_pdl_breakout",
+      "fvg_pullback",
+      "squeeze_expansion"
+    ],
+    "params": {
+      "entry_windows": [
+        [
+          "09:45",
+          "11:30"
+        ],
+        [
+          "13:30",
+          "14:30"
+        ]
+      ],
+      "midday_block": [
+        "11:30",
+        "13:30"
+      ],
+      "midday_requires": "rvol5>=2.0",
+      "no_entry_before": "09:45",
+      "no_entry_after": "14:30",
+      "time_exit": "15:00",
+      "min_triggers_same_direction": 2,
+      "trigger_lookback_bars_5m": 3,
+      "trigger_bar": {
+        "rvol5_min": 1.5,
+        "body_pct_min": 0.6,
+        "close_beyond_level": true
+      },
+      "option": {
+        "max_spread_pct_of_mid": 3.0,
+        "min_oi_contracts": 1000,
+        "min_volume_today": 200,
+        "note": "assumption defaults, calibrate per stock; Nifty options far more liquid"
+      },
+      "iv": {
+        "single_leg_max_iv_rank": 50,
+        "spread_if_iv_rank_above": 50,
+        "block_if_iv_rank_above": 80
+      },
+      "results_block": "skip if results date is today or tomorrow (BSE/NSE corporate calendar), and on the first session after results",
+      "ban_block": "skip if symbol in NSE F&O ban list (no fresh positions allowed)",
+      "max_entries_per_day": 3,
+      "max_entries_per_symbol_per_day": 1,
+      "stop_after_losses": 2,
+      "vix_spike_pct": 10.0,
+      "min_dte": 7
+    }
+  },
+  "assumptions": [
+    "All numeric thresholds are tunable defaults, not tested optima.",
+    "Signals evaluated on closed candles; 2-3 min refresh only re-reads state.",
+    "Nifty 50 membership from NSE index constituent list; all constituents are F&O stocks.",
+    "Stock options are monthly (last Tuesday); Nifty weekly expiry is Tuesday; verify at nseindia.com contract specifications.",
+    "Lot sizes: Nifty 65 per quantsapp/NSE file; stock lots revised per NSE circular 134/2026 (effective 28 Oct 2026; increases and non-multiple reductions apply from Jan 2027 expiry); always read the live NSE market-lot file.",
+    "Premium-based stop (e.g. -30%) and targets are not specified by the strategies; choose and backtest your own."
+  ]
+}

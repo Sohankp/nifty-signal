@@ -1,0 +1,10 @@
+# local / generated — do not ship
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+node_modules/
+var/*
+!var/.gitkeep

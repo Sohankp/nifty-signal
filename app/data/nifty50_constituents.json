@@ -1,0 +1,310 @@
+{
+ "_note": "Nifty 50 constituents as best known when written (late 2025 base, e.g. INDIGO and MAXHEALTH added Sep 2025; TMPV = Tata Motors Passenger Vehicles after the demerger). Index rebalances happen semi-annually: VERIFY against NSE's current list (niftyindices.com / NSE ind_nifty50list.csv) before real use. approx_price is a mock seed only, not a market quote. sector_index names are NSE sector indices; verify exact Upstox instrument keys.",
+ "index": {
+  "symbol": "NIFTY",
+  "approx_price": 26000,
+  "strike_step": 50
+ },
+ "constituents": [
+  {
+   "symbol": "ADANIENT",
+   "sector": "Metals & Mining",
+   "sector_index": "NIFTY METAL",
+   "approx_price": 2400
+  },
+  {
+   "symbol": "ADANIPORTS",
+   "sector": "Services",
+   "sector_index": "NIFTY INFRA",
+   "approx_price": 1450
+  },
+  {
+   "symbol": "APOLLOHOSP",
+   "sector": "Healthcare",
+   "sector_index": "NIFTY HEALTHCARE",
+   "approx_price": 7500
+  },
+  {
+   "symbol": "ASIANPAINT",
+   "sector": "Consumer Durables",
+   "sector_index": "NIFTY CONSR DURBL",
+   "approx_price": 2500
+  },
+  {
+   "symbol": "AXISBANK",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY BANK",
+   "approx_price": 1200
+  },
+  {
+   "symbol": "BAJAJ-AUTO",
+   "sector": "Automobile",
+   "sector_index": "NIFTY AUTO",
+   "approx_price": 8800
+  },
+  {
+   "symbol": "BAJFINANCE",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 1000
+  },
+  {
+   "symbol": "BAJAJFINSV",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 2000
+  },
+  {
+   "symbol": "BEL",
+   "sector": "Capital Goods",
+   "sector_index": "NIFTY INDIA DEFENCE",
+   "approx_price": 410
+  },
+  {
+   "symbol": "BHARTIARTL",
+   "sector": "Telecommunication",
+   "sector_index": "NIFTY INFRA",
+   "approx_price": 2050
+  },
+  {
+   "symbol": "CIPLA",
+   "sector": "Healthcare",
+   "sector_index": "NIFTY PHARMA",
+   "approx_price": 1550
+  },
+  {
+   "symbol": "COALINDIA",
+   "sector": "Oil Gas & Fuels",
+   "sector_index": "NIFTY ENERGY",
+   "approx_price": 385
+  },
+  {
+   "symbol": "DRREDDY",
+   "sector": "Healthcare",
+   "sector_index": "NIFTY PHARMA",
+   "approx_price": 1250
+  },
+  {
+   "symbol": "EICHERMOT",
+   "sector": "Automobile",
+   "sector_index": "NIFTY AUTO",
+   "approx_price": 6900
+  },
+  {
+   "symbol": "ETERNAL",
+   "sector": "Consumer Services",
+   "sector_index": "NIFTY CONSUMPTION",
+   "approx_price": 310
+  },
+  {
+   "symbol": "GRASIM",
+   "sector": "Construction Materials",
+   "sector_index": "NIFTY COMMODITIES",
+   "approx_price": 2800
+  },
+  {
+   "symbol": "HCLTECH",
+   "sector": "Information Technology",
+   "sector_index": "NIFTY IT",
+   "approx_price": 1550
+  },
+  {
+   "symbol": "HDFCBANK",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY BANK",
+   "approx_price": 990
+  },
+  {
+   "symbol": "HDFCLIFE",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 760
+  },
+  {
+   "symbol": "HINDALCO",
+   "sector": "Metals & Mining",
+   "sector_index": "NIFTY METAL",
+   "approx_price": 800
+  },
+  {
+   "symbol": "HINDUNILVR",
+   "sector": "FMCG",
+   "sector_index": "NIFTY FMCG",
+   "approx_price": 2450
+  },
+  {
+   "symbol": "ICICIBANK",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY BANK",
+   "approx_price": 1380
+  },
+  {
+   "symbol": "INDIGO",
+   "sector": "Services",
+   "sector_index": "NIFTY SERVICES SECTOR",
+   "approx_price": 5800
+  },
+  {
+   "symbol": "INFY",
+   "sector": "Information Technology",
+   "sector_index": "NIFTY IT",
+   "approx_price": 1550
+  },
+  {
+   "symbol": "ITC",
+   "sector": "FMCG",
+   "sector_index": "NIFTY FMCG",
+   "approx_price": 410
+  },
+  {
+   "symbol": "JIOFIN",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 310
+  },
+  {
+   "symbol": "JSWSTEEL",
+   "sector": "Metals & Mining",
+   "sector_index": "NIFTY METAL",
+   "approx_price": 1150
+  },
+  {
+   "symbol": "KOTAKBANK",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY BANK",
+   "approx_price": 2100
+  },
+  {
+   "symbol": "LT",
+   "sector": "Construction",
+   "sector_index": "NIFTY INFRA",
+   "approx_price": 3950
+  },
+  {
+   "symbol": "M&M",
+   "sector": "Automobile",
+   "sector_index": "NIFTY AUTO",
+   "approx_price": 3700
+  },
+  {
+   "symbol": "MARUTI",
+   "sector": "Automobile",
+   "sector_index": "NIFTY AUTO",
+   "approx_price": 16000
+  },
+  {
+   "symbol": "MAXHEALTH",
+   "sector": "Healthcare",
+   "sector_index": "NIFTY HEALTHCARE",
+   "approx_price": 1150
+  },
+  {
+   "symbol": "NESTLEIND",
+   "sector": "FMCG",
+   "sector_index": "NIFTY FMCG",
+   "approx_price": 1250
+  },
+  {
+   "symbol": "NTPC",
+   "sector": "Power",
+   "sector_index": "NIFTY ENERGY",
+   "approx_price": 330
+  },
+  {
+   "symbol": "ONGC",
+   "sector": "Oil Gas & Fuels",
+   "sector_index": "NIFTY ENERGY",
+   "approx_price": 250
+  },
+  {
+   "symbol": "POWERGRID",
+   "sector": "Power",
+   "sector_index": "NIFTY ENERGY",
+   "approx_price": 280
+  },
+  {
+   "symbol": "RELIANCE",
+   "sector": "Oil Gas & Fuels",
+   "sector_index": "NIFTY ENERGY",
+   "approx_price": 1500
+  },
+  {
+   "symbol": "SBILIFE",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 2000
+  },
+  {
+   "symbol": "SBIN",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY BANK",
+   "approx_price": 950
+  },
+  {
+   "symbol": "SHRIRAMFIN",
+   "sector": "Financial Services",
+   "sector_index": "NIFTY FIN SERVICE",
+   "approx_price": 800
+  },
+  {
+   "symbol": "SUNPHARMA",
+   "sector": "Healthcare",
+   "sector_index": "NIFTY PHARMA",
+   "approx_price": 1750
+  },
+  {
+   "symbol": "TATACONSUM",
+   "sector": "FMCG",
+   "sector_index": "NIFTY FMCG",
+   "approx_price": 1150
+  },
+  {
+   "symbol": "TMPV",
+   "sector": "Automobile",
+   "sector_index": "NIFTY AUTO",
+   "approx_price": 400
+  },
+  {
+   "symbol": "TATASTEEL",
+   "sector": "Metals & Mining",
+   "sector_index": "NIFTY METAL",
+   "approx_price": 170
+  },
+  {
+   "symbol": "TCS",
+   "sector": "Information Technology",
+   "sector_index": "NIFTY IT",
+   "approx_price": 3100
+  },
+  {
+   "symbol": "TECHM",
+   "sector": "Information Technology",
+   "sector_index": "NIFTY IT",
+   "approx_price": 1450
+  },
+  {
+   "symbol": "TITAN",
+   "sector": "Consumer Durables",
+   "sector_index": "NIFTY CONSR DURBL",
+   "approx_price": 3800
+  },
+  {
+   "symbol": "TRENT",
+   "sector": "Consumer Services",
+   "sector_index": "NIFTY CONSUMPTION",
+   "approx_price": 4500
+  },
+  {
+   "symbol": "ULTRACEMCO",
+   "sector": "Construction Materials",
+   "sector_index": "NIFTY COMMODITIES",
+   "approx_price": 11800
+  },
+  {
+   "symbol": "WIPRO",
+   "sector": "Information Technology",
+   "sector_index": "NIFTY IT",
+   "approx_price": 245
+  }
+ ]
+}

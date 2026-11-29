@@ -1,0 +1,2 @@
+# Optional: only needed for UPSTOX_WEBSOCKET_ENABLED=true (we use just its protobuf decoder module).
+upstox-python-sdk>=2.31
