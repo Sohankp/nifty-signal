@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0c1016">
+  <title>Nifty 50 option signals</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;650;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>Nifty 50 option signals</h1>
+      <p class="sub">
+        <span id="source-badge" class="src-badge" hidden></span>
+        <span id="meta-line">Loading…</span>
+        <span class="dot" aria-hidden="true">·</span>
+        <span id="api-line" class="muted"></span>
+      </p>
+      <p class="rule" id="rule-line"></p>
+    </div>
+    <div class="top-actions">
+      <nav class="view-tabs" id="view-tabs" hidden aria-label="Views">
+        <button type="button" class="tab on" data-view="signals">Signals</button>
+        <button type="button" class="tab" data-view="journal">Journal</button>
+      </nav>
+      <div class="countdown" id="countdown" title="Time until the next automatic reload">—</div>
+      <button type="button" class="btn primary" id="btn-refresh" title="POST /refresh, then reload">Refresh</button>
+      <button type="button" class="btn icon" id="btn-theme" aria-label="Switch theme" title="Switch theme">☀</button>
+    </div>
+  </header>
+
+  <p class="disclaimer" role="note">
+    Paper signals only. Educational, not financial advice. Mock data is synthetic. Thresholds are untested defaults.
+  </p>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main>
+  <div id="signals-view">
+  <div class="toolbar">
+    <label class="search">
+      <span class="sr-only">Search</span>
+      <input id="search" type="search" placeholder="Search symbol or sector" autocomplete="off">
+    </label>
+    <div class="filters">
+      <div class="seg" role="group" aria-label="Colour filter">
+        <button type="button" class="seg-btn on" data-color="">All</button>
+        <button type="button" class="seg-btn" data-color="GREEN">Green</button>
+        <button type="button" class="seg-btn" data-color="RED">Red</button>
+        <button type="button" class="seg-btn" data-color="GREY">Grey</button>
+      </div>
+      <label class="toggle">
+        <input type="checkbox" id="entry-only">
+        <span>Entry only</span>
+      </label>
+      <div class="seg" id="rs-filter" role="group" aria-label="Relative strength filter" hidden>
+        <button type="button" class="seg-btn on" data-rs="">All RS</button>
+        <button type="button" class="seg-btn" data-rs="Outperforming">Out</button>
+        <button type="button" class="seg-btn" data-rs="Underperforming">Under</button>
+        <button type="button" class="seg-btn" data-rs="In line">In line</button>
+      </div>
+    </div>
+    <p class="counts" id="counts"></p>
+  </div>
+
+    <div class="table-wrap" id="table-wrap">
+      <div class="loading" id="loading">Loading signals…</div>
+    </div>
+  </div>
+
+  <div id="journal-view" hidden>
+    <div class="toolbar">
+      <div class="filters">
+        <div class="seg" role="group" aria-label="Journal day filter">
+          <button type="button" class="seg-btn on" data-jday="all">All days</button>
+          <button type="button" class="seg-btn" data-jday="today">Today</button>
+        </div>
+        <div class="seg" role="group" aria-label="Journal status filter">
+          <button type="button" class="seg-btn on" data-jstatus="all">All</button>
+          <button type="button" class="seg-btn" data-jstatus="open">Open</button>
+          <button type="button" class="seg-btn" data-jstatus="closed">Closed</button>
+        </div>
+      </div>
+      <p class="counts" id="journal-counts"></p>
+    </div>
+    <div class="j-stats" id="journal-stats"></div>
+    <div class="table-wrap" id="journal-wrap">
+      <div class="loading">Loading journal…</div>
+    </div>
+  </div>
+  </main>
+
+  <div class="panel-root" id="panel-root" hidden>
+    <div class="backdrop" id="backdrop"></div>
+    <aside class="panel" id="panel" role="dialog" aria-modal="true" aria-labelledby="panel-title" tabindex="-1">
+      <div class="panel-head">
+        <div>
+          <h2 id="panel-title"></h2>
+          <p class="panel-sub" id="panel-sub"></p>
+        </div>
+        <button type="button" class="btn icon" id="btn-close" aria-label="Close">✕</button>
+      </div>
+      <div class="panel-body" id="panel-body"></div>
+    </aside>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
