@@ -49,6 +49,10 @@ class BacktestConfig:
 
     symbols: Optional[Sequence[str]] = None   # None = all constituents
     force_fetch: bool = False                 # ignore cache and hit the API again
+    # Download series the cache does not have, and leave series that are already there.
+    refetch_missing: bool = False
+    # Drop sessions shorter than this. A normal cash session is 75 five-minute bars.
+    min_session_bars: int = 60
 
     @property
     def start_date(self) -> date:

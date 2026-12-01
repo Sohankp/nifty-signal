@@ -531,7 +531,9 @@ API: `GET` / `POST /journal`, `GET /journal/stats`, `PATCH` / `DELETE /journal/{
 
 ## One-month strategy backtest
 
-This is a **separate** tool. It does not change the live app's strategies, colour rule, or Entry Possible thresholds. It replays the same engine (`evaluate_snapshot`) on historical 5-minute bars and grades signals on the **underlying** price. Option P&L is not computed, because there is no historical option-premium series in this data set. The option-chain strategy is always `NA` (`no historical data`); chains are never synthesized.
+This is a **separate** tool. It does not change the live app's strategies, colour rule, entry-bias rule, or live Entry Possible behaviour. It replays the same engine (`evaluate_snapshot`) on historical 5-minute bars and grades signals on the **underlying** price. Option P&L is not computed, because there is no historical option-premium series in this data set. The option-chain strategy is always `NA` (`no historical data`); chains are never synthesized.
+
+Historical option chains do not exist, so the replay skips **only** the liquid-contract check. Every other Entry Possible gate (bias, time window, Nifty, VIX, triggers, candle strength, IV rank, ban, results, daily limits) is the live gate. The live app still requires a liquid contract. `summary.txt` and `trades_entry.csv` (`contract_check=skipped`) record that skip.
 
 From the repo root, with a valid Upstox token already in `var/upstox_token.json` (or `UPSTOX_ACCESS_TOKEN` in `.env`):
 
@@ -539,17 +541,27 @@ From the repo root, with a valid Upstox token already in `var/upstox_token.json`
 python scripts/backtest.py --days 22
 ```
 
-That window ends at the last weekday strictly before today (Asia/Kolkata). Bars are cached in `var/backtest_cache/` so a rerun of the same window makes zero API calls. Reports land in `var/backtest_out/`:
+Stop the live app during the first download. The live process and this download share the Upstox rate budget; a shared budget is what dropped sector series on the first real run.
 
-- `summary.txt` — fire-rates (Bullish / Bearish / Neutral / NA per strategy), Entry Possible frequency and win rates, breakdowns by time of day and direction
-- `trades_entry.csv` — one row per de-duplicated Entry Possible trade
+That window ends at the last weekday strictly before today (Asia/Kolkata). Bars are cached in `var/backtest_cache/`. A **complete** cache makes zero API calls on a rerun. A partial cache is not treated as complete: the next run downloads only the missing series (with backoff on empty or failed responses). If a previous run left holes, fill them explicitly with:
+
+```bash
+python scripts/backtest.py --days 22 --refetch-missing
+```
+
+`--refetch-missing` also fills stock-futures series, which feed `oi_buildup_futures` but do not by themselves mark the cache incomplete. Reports land in `var/backtest_out/`:
+
+- `summary.txt` — starts with a **DATA COMPLETENESS** section (missing series and the strategies they affect), then fire-rates, an entry-gate funnel, Entry Possible frequency and win rates, a trigger-relaxed bucket, breakdowns by time of day and direction, and a per-strategy table with ATR win rate, percent-rule win rate, and average MFE/MAE. Excluded sessions (weekends, and days with fewer than `--min-session-bars` five-minute bars; a normal session has 75, which drops Diwali Muhurat) are listed with the reason.
+- `trades_entry.csv` — one row per de-duplicated Entry Possible trade, graded on the underlying (signal-bar close, next-open sensitivity, ATR and percent races, +15/+30/+60m, 15:15, MFE/MAE). `contract_check` is `skipped`.
+- `trades_except_triggers.csv` — the same grading for bars that cleared every gate except the entry-trigger count
+- `near_entries.csv` — every bar that passed the entry-bias rule and then failed a later gate, with the first gate that failed
 - `trades_strategy.csv` — one row per de-duplicated individual strategy fire
 - `bars.csv` — every evaluated symbol-bar
 - `config.json` — the exact grading knobs used
 
-Useful flags: `--end-date YYYY-MM-DD`, `--symbols RELIANCE,TCS`, `--atr-target 1.0 --atr-stop 1.0`, `--pct-target 0.5 --pct-stop 0.3`, `--cooldown-bars 0`, `--source mock` (offline, uses the synthetic provider), `--force-fetch` (ignore the cache). A first Upstox run downloads about two months of 5m bars (replay plus warm-up) and about a year of daily bars, and respects the existing client rate limiter and the 1-month-per-call 5m cap. `var/` is gitignored.
+Useful flags: `--end-date YYYY-MM-DD`, `--symbols RELIANCE,TCS`, `--atr-target 1.0 --atr-stop 1.0`, `--pct-target 0.5 --pct-stop 0.3`, `--cooldown-bars 0`, `--min-session-bars 60`, `--source mock` (offline, uses the synthetic provider), `--force-fetch` (ignore the cache and download everything again), `--refetch-missing` (download only what the cache lacks). A first Upstox run downloads about two months of 5m bars (replay plus warm-up) and about a year of daily bars, and respects the existing client rate limiter and the 1-month-per-call 5m cap. `var/` is gitignored.
 
-Without a usable token the command exits with instructions instead of inventing results.
+Without a usable token the command exits with instructions instead of inventing results. A complete cache still runs with no token.
 
 ## Project structure
 ```

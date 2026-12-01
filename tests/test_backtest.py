@@ -304,13 +304,21 @@ def test_mock_end_to_end_writes_reports(settings, spec, tmp_path):
     out = write_reports(result, cfg, extra={"data_source": "mock"})
     assert (out / "summary.txt").exists()
     assert (out / "trades_entry.csv").exists()
+    assert (out / "trades_except_triggers.csv").exists()
     assert (out / "trades_strategy.csv").exists()
+    assert (out / "near_entries.csv").exists()
     assert (out / "bars.csv").exists()
     text = (out / "summary.txt").read_text()
     assert "Option P&L is not computed" in text
     assert "option_chain_walls_pcr" in text
+    assert "DATA COMPLETENESS" in text
+    assert "Liquid-contract check: skipped" in text
+    assert "Entry gate funnel" in text
+    assert "% win" in text
     # fire-rate denominator equals number of bar records
     assert f"n = {len(result.bars)} symbol-bars" in text
+    near_header = (out / "near_entries.csv").read_text().splitlines()[0]
+    assert "first_failed_gate" in near_header
 
 
 def test_cli_mock_smoke(settings, tmp_path, monkeypatch):
@@ -356,3 +364,274 @@ def test_auto_without_token_exits_2(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "No usable Upstox token" in err
     assert "python scripts/backtest.py --days 22" in err
+
+
+# --------------------------------------------------------------------------- contract skip, funnel, sessions, refetch
+def _boost(df, when, volume=50_000.0):
+    mask = df["ts"] + pd.Timedelta(minutes=5) == when
+    assert mask.any()
+    df.loc[mask, "open"] = 100.0
+    df.loc[mask, "close"] = 101.0
+    df.loc[mask, "high"] = 101.2
+    df.loc[mask, "low"] = 99.9
+    df.loc[mask, "volume"] = volume
+
+
+def _forced_signals(spec):
+    from app.engine.aggregate import bias_summary
+    from app.engine.color_rule import STRICT_RULE
+    from app.models import StrategySignal
+    sigs = ([StrategySignal(id=f"s{i}", name=f"s{i}", layer="Bias", state="Bullish", reason="x") for i in range(8)]
+            + [StrategySignal(id="orb30_filtered", name="orb", layer="Both", state="Bullish", reason="x",
+                              trigger="Bullish", trigger_bars_ago=0),
+               StrategySignal(id="fvg_pullback", name="fvg", layer="Entry", state="Bullish", reason="x",
+                              trigger="Bullish", trigger_bars_ago=1)]
+            + [StrategySignal(id=f"s{i}", name=f"s{i}", layer="Bias", state="Neutral", reason="x") for i in range(10, 14)])
+    return sigs, bias_summary(sigs, STRICT_RULE)
+
+
+def test_live_gate_requires_contract_backtest_skips_it(snapshot, spec, monkeypatch):
+    """Empty chains block the live gate. The backtest flag skips only that check."""
+    import copy
+    from app.engine.aggregate import PaperLedger, entry_decision, pick_contract
+    from app.engine.context import InstrumentCtx
+    from app.engine.runner import evaluate_snapshot
+
+    sym = "RELIANCE"
+    snap = copy.copy(snapshot)
+    snap.symbols = dict(snapshot.symbols)
+    sd = copy.copy(snap.symbols[sym])
+    sd.chains = {}
+    sd.iv_rank = 30.0
+    snap.symbols = {sym: sd}
+    snap.vix = None
+    snap.results_calendar = {}
+    snap.ban_list = set()
+    c = InstrumentCtx(sd.intraday, sd.daily, snap.session_date, snap.as_of)
+    c.df5.loc[c.i, "rvol"] = 2.0
+    c.df5.loc[c.i, "body"] = 0.8
+    sigs, bias = _forced_signals(spec)
+
+    live = entry_decision(sym, sigs, bias, c, snap, spec, "Bullish", PaperLedger(), None)
+    assert not live.possible
+    contract = next(chk for chk in live.checks if chk.name == "liquid contract")
+    assert not contract.passed
+    assert "option chain missing" in contract.detail
+    assert "skipped" not in contract.detail
+    assert pick_contract(sd, float(c.last["close"]), "CALL", "SINGLE_LEG", snap.session_date,
+                         spec.entry, 1.0, None)[0] is None
+
+    seen = {}
+    from app.engine import runner
+    real = runner.entry_decision
+
+    def wrap(*a, **k):
+        seen["flag"] = k.get("require_liquid_contract", "missing")
+        return real(*a, **k)
+
+    monkeypatch.setattr(runner, "entry_decision", wrap)
+    # One symbol is enough to prove the live default. The full book is covered elsewhere.
+    one = copy.copy(snapshot)
+    one.symbols = {sym: snapshot.symbols[sym]}
+    evaluate_snapshot(one, spec)
+    assert seen["flag"] is True
+    monkeypatch.undo()
+
+    def boom(*_a, **_k):
+        raise AssertionError("pick_contract must not run when the contract check is skipped")
+
+    monkeypatch.setattr("app.engine.aggregate.pick_contract", boom)
+    skipped = entry_decision(sym, sigs, bias, c, snap, spec, "Bullish", PaperLedger(), None,
+                             require_liquid_contract=False)
+    assert skipped.possible
+    assert skipped.contract is None
+    chk = next(c_ for c_ in skipped.checks if c_.name == "liquid contract")
+    assert chk.passed and "skipped" in chk.detail
+
+
+def test_gate_funnel_counts_first_failure():
+    from app.backtest.gates import classify_checks, funnel_counts
+    from app.backtest.replay import BarRecord
+    from app.models import GateCheck
+
+    names = [
+        "decisive bias", "not in F&O ban", "no results today/tomorrow/after", "daily limits",
+        "loss limit", "time window", "Nifty not against", "no VIX spike", ">= 2 entry triggers",
+        "trigger candle strength", "IV Rank not too rich", "liquid contract",
+    ]
+
+    def checks(failed):
+        return [GateCheck(name=n, passed=n not in failed, detail="x") for n in names]
+
+    flags, first, _detail, except_triggers = classify_checks(checks({">= 2 entry triggers"}))
+    assert first == "triggers" and except_triggers and flags["candle"] and flags["contract"]
+    flags2, first2, _, except2 = classify_checks(checks({"trigger candle strength"}))
+    assert first2 == "candle" and not except2
+    _, _, _, except3 = classify_checks(checks({">= 2 entry triggers", "liquid contract"}))
+    assert not except3
+
+    def rec(gates, first="", bias=True):
+        return BarRecord(
+            session_date="2026-11-27", as_of="2026-11-27T10:00:00+05:30", symbol="AAA",
+            color="GREEN", entry_possible=not first, entry_side="CALL" if not first else None,
+            bias_bullish=10, bias_bearish=0, bias_neutral=0, bias_na=4,
+            fired_triggers=[], states={}, triggers={}, reasons={},
+            entry_bias_passed=bias, first_failed_gate=first, gates=gates,
+        )
+
+    full = {k: True for k in ("bias", "ban", "results", "limits", "loss", "time", "nifty", "vix",
+                              "triggers", "candle", "iv", "contract")}
+    fail_time = dict(full, time=False, nifty=False, vix=False, triggers=False, candle=False, iv=False, contract=False)
+    fail_trig = dict(full, triggers=False)
+    rows = funnel_counts([
+        rec(fail_time, "time"),
+        rec(fail_trig, "triggers"),
+        rec(full, ""),
+        rec({}, "", bias=False),
+    ])
+    by = {k: (reached, passed, failed) for k, reached, passed, failed in rows}
+    assert by["bias"] == (3, 3, 0)
+    assert by["time"] == (3, 2, 1)
+    assert by["triggers"] == (2, 1, 1)
+    assert by["contract"] == (1, 1, 0)
+
+
+def test_short_session_and_weekend_are_excluded(monkeypatch):
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=8, symbols=("AAA",))
+    sun = date(2026, 11, 22)
+    assert sun.weekday() == 6
+    store.equity_5m["AAA"] = pd.concat(
+        [store.equity_5m["AAA"], _bars_for_day(sun, 100.0)], ignore_index=True)
+    short = date(2026, 11, 19)
+
+    def _cut(df, day, n):
+        if df is None or getattr(df, "empty", True) or "ts" not in getattr(df, "columns", []):
+            return df
+        is_day = pd.to_datetime(df["ts"]).dt.date == day
+        return pd.concat([df.loc[~is_day], df.loc[is_day].head(n)], ignore_index=True)
+
+    store.equity_5m["AAA"] = _cut(store.equity_5m["AAA"], short, 8)
+    store.fut_5m["AAA"] = _cut(store.fut_5m["AAA"], short, 8)
+    store.fut_5m["NIFTY"] = _cut(store.fut_5m["NIFTY"], short, 8)
+    store.sector_5m["NIFTY IT"] = _cut(store.sector_5m["NIFTY IT"], short, 8)
+    store.vix_5m = _cut(store.vix_5m, short, 8)
+
+    cfg = BacktestConfig(days=8, end_date=end, symbols=["AAA"], min_session_bars=60)
+    found = store.sessions_in(cfg.start_date, cfg.end_date)
+    kept, excluded = store.partition_sessions(found, cfg.min_session_bars)
+    why = {d: reason for d, reason in excluded}
+    assert sun in why and "weekend" in why[sun] and "Sunday" in why[sun]
+    assert short in why and "short session" in why[short]
+    assert sun not in kept and short not in kept
+
+    monkeypatch.setattr("app.backtest.replay.evaluate_snapshot", lambda *a, **k: {})
+    result = replay(store, load_spec_safe(), cfg)
+    assert sun.isoformat() not in result.sessions
+    assert short.isoformat() not in result.sessions
+    text = __import__("app.backtest.report", fromlist=["summarize"]).summarize(result, cfg)
+    assert sun.isoformat() in text and "weekend" in text
+    assert short.isoformat() in text and "short session" in text
+
+
+def load_spec_safe():
+    from app.engine.spec import load_spec
+    from app.config import Settings
+    return load_spec(Settings().SPEC_PATH)
+
+
+def test_partial_cache_refetch_skips_series_already_present(tmp_path, settings, monkeypatch):
+    from app.backtest.fetch import cache_covers, fetch_many, load_or_fetch
+
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=5, symbols=("AAA", "BBB"))
+    cfg = BacktestConfig(days=5, end_date=end, cache_dir=tmp_path / "cache", out_dir=tmp_path / "out",
+                         source="upstox", symbols=["AAA", "BBB"], refetch_missing=True)
+    assert cache_covers(store, cfg)
+    store.sector_daily.clear()
+    store.sector_5m.pop("NIFTY IT")
+    assert not store.is_complete(cfg.start_date, cfg.end_date, ["AAA", "BBB"])
+    assert not cache_covers(store, cfg)
+    gaps = {(g.kind, g.name): g for g in store.series_gaps(["AAA", "BBB"], include_futures=True)}
+    assert ("sector_5m", "NIFTY IT") in gaps
+    assert ("sector_daily", "NIFTY IT") in gaps
+    assert ("equity_5m", "AAA") not in gaps
+    assert ("equity_daily", "AAA") not in gaps
+    assert gaps[("sector_5m", "NIFTY IT")].strategies == ("rel_strength",)
+    store.save(cfg.cache_dir)
+
+    seen = {}
+
+    def fake_fetch(_settings, cfg, existing=None):
+        seen["gaps"] = [(g.kind, g.name) for g in existing.series_gaps(list(cfg.symbols), include_futures=True)]
+        existing.sector_5m["NIFTY IT"] = existing.equity_5m["AAA"]
+        existing.sector_daily["NIFTY IT"] = existing.equity_daily["AAA"]
+        existing.meta["refetched_series"] = ["sector_5m:NIFTY IT", "sector_daily:NIFTY IT"]
+        return existing
+
+    monkeypatch.setattr("app.backtest.fetch.fetch_upstox", fake_fetch)
+    out = load_or_fetch(settings, cfg)
+    assert ("equity_5m", "AAA") not in seen["gaps"]
+    assert ("sector_5m", "NIFTY IT") in seen["gaps"]
+    assert ("sector_daily", "NIFTY IT") in seen["gaps"]
+    assert out.series_gaps(["AAA", "BBB"], include_futures=True) == []
+    assert out.meta.get("cache_hit") is False
+
+    sleeps = []
+    calls = {"n": 0}
+
+    class _Pool:
+        def _parallel(self, fn, items):
+            return {it: fn(it) for it in items}
+
+    def flaky(_key):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("local rate budget exhausted")
+        return pd.DataFrame({"close": [1.0]})
+
+    found, errors = fetch_many(_Pool(), flaky, ["NIFTY IT"], attempts=4, sleep=lambda s: sleeps.append(s), base=1.0)
+    assert list(found) == ["NIFTY IT"] and not errors
+    assert sleeps == [1.0, 2.0]
+
+
+def test_replay_grades_entries_when_only_the_contract_gate_would_fail(spec, monkeypatch, tmp_path):
+    """A bar that passes every live gate except the missing chain becomes a graded entry."""
+    from app.engine.strategies import REGISTRY, Eval
+
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=5, symbols=("AAA",))
+    store.equity_daily["AAA"] = store.equity_daily["AAA"].iloc[:40].reset_index(drop=True)
+    _boost(store.equity_5m["AAA"], _ts(end, 10, 0))
+    _boost(store.equity_5m["AAA"], _ts(end, 10, 5))
+
+    def _forced(sp, c, _m):
+        if sp.id == "orb30_filtered":
+            return Eval("Bullish", "forced", {}, "Bullish", 0)
+        if sp.id == "vwap_pullback" and c.tod() != time(10, 5):
+            return Eval("Bullish", "forced", {}, "Bullish", 0)
+        return Eval("Bullish", "forced", {})
+
+    for sid in list(REGISTRY):
+        monkeypatch.setitem(REGISTRY, sid, _forced)
+
+    cfg = BacktestConfig(days=2, end_date=end, symbols=["AAA"], out_dir=tmp_path / "out",
+                         cache_dir=tmp_path / "cache")
+    result = replay(store, spec, cfg)
+    assert result.entry_trades, "trades_entry should fill once the contract check is skipped"
+    assert all(t.contract_check == "skipped" for t in result.entry_trades)
+    assert all("contract check skipped" in t.notes for t in result.entry_trades)
+    assert result.trigger_relaxed_trades, "bars that failed only the trigger gate should be graded"
+    assert all(t.kind == "entry_except_triggers" for t in result.trigger_relaxed_trades)
+    assert any(r.first_failed_gate == "triggers" for r in result.bars)
+    out = write_reports(result, cfg)
+    entry_csv = (out / "trades_entry.csv").read_text()
+    assert "skipped" in entry_csv
+    assert len(entry_csv.splitlines()) >= 2
+    near = (out / "near_entries.csv").read_text()
+    assert "triggers" in near
+    text = (out / "summary.txt").read_text()
+    assert "Entry gate funnel" in text
+    assert "entry triggers" in text
+    assert "Liquid-contract check: skipped" in text
+    assert "avg MFE%" in text

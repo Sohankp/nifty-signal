@@ -10,7 +10,7 @@ from pathlib import Path
 from ..config import PROJECT_DIR, Settings, get_settings
 from ..engine.spec import load_spec
 from .config import BacktestConfig, default_end_date
-from .fetch import credential_status, load_or_fetch, store_from_mock
+from .fetch import cache_covers, credential_status, load_or_fetch, store_from_mock
 from .replay import replay
 from .report import write_reports
 from .store import BarStore
@@ -49,6 +49,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--to-bar", type=_parse_time, default=time(15, 25))
     p.add_argument("--exit-time", type=_parse_time, default=time(15, 15))
     p.add_argument("--force-fetch", action="store_true", help="Ignore the cache and hit the API again.")
+    p.add_argument("--refetch-missing", action="store_true",
+                   help="Keep cached series and download only what is still missing "
+                        "(including stock futures). A partial cache is never treated as complete.")
+    p.add_argument("--min-session-bars", type=int, default=60,
+                   help="Drop sessions with fewer than this many 5m bars (a normal session has 75). "
+                        "Weekend dates are always dropped. Default 60.")
     p.add_argument("--log-level", default="INFO")
     return p
 
@@ -75,14 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         cooldown_bars=args.cooldown_bars,
         symbols=[s.strip().upper() for s in args.symbols.split(",") if s.strip()] or None,
         force_fetch=args.force_fetch,
+        refetch_missing=args.refetch_missing,
+        min_session_bars=args.min_session_bars,
     )
     creds = credential_status(settings)
     source = args.source
     if source == "auto":
         # Cache that already covers the window counts as runnable without a live token.
         cached = None if args.force_fetch else BarStore.load(cfg.cache_dir)
-        cache_ok = cached is not None and cached.is_complete(
-            cfg.start_date, cfg.end_date, list(cfg.symbols) if cfg.symbols else None)
+        cache_ok = cache_covers(cached, cfg)
         if cache_ok:
             source = "upstox" if (cached.meta or {}).get("source") == "upstox" else "mock"
             # load_or_fetch will take the cache path; source is only for a miss.
@@ -94,9 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg.source = source  # type: ignore[assignment]
 
     if source == "upstox" and not creds["usable"]:
-        cached = BarStore.load(cfg.cache_dir)
-        cache_ok = cached is not None and not args.force_fetch and cached.is_complete(
-            cfg.start_date, cfg.end_date, list(cfg.symbols) if cfg.symbols else None)
+        cached = None if args.force_fetch else BarStore.load(cfg.cache_dir)
+        cache_ok = cache_covers(cached, cfg)
         if not cache_ok:
             _print_need_token(creds, cfg)
             return 2
@@ -113,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if store.meta.get("warnings"):
         extra["fetch_warnings"] = len(store.meta["warnings"])
+    if store.meta.get("refetched_series"):
+        extra["refetched_series"] = ", ".join(store.meta["refetched_series"])
     out = write_reports(result, cfg, extra)
     summary = (out / "summary.txt").read_text()
     sys.stdout.write(summary)
@@ -133,10 +141,16 @@ def _print_need_token(creds: dict, cfg: BacktestConfig) -> None:
         "var/upstox_token.json, or UPSTOX_ACCESS_TOKEN in .env), from the repo root run:\n\n"
         "  python scripts/backtest.py --days 22\n\n"
         "That defaults to the last completed weekday before today, caches bars in "
-        "var/backtest_cache/ (reruns make zero API calls), and writes reports to "
-        "var/backtest_out/ (summary.txt, trades_entry.csv, trades_strategy.csv, bars.csv).\n"
+        "var/backtest_cache/ (a complete cache makes zero API calls), and writes reports to "
+        "var/backtest_out/ (summary.txt, trades_entry.csv, trades_except_triggers.csv, "
+        "near_entries.csv, trades_strategy.csv, bars.csv).\n"
+        "Stop the live app during the first download so the two processes do not share "
+        "the Upstox rate budget. If a previous run left holes (for example missing sector "
+        "series), rerun and fetch only what is missing:\n\n"
+        "  python scripts/backtest.py --days 22 --refetch-missing\n\n"
         "A first run downloads about two months of 5m bars (replay + warm-up) plus about a "
-        "year of daily bars, and will take a while because of Upstox rate limits.\n"
+        "year of daily bars, and will take a while because of Upstox rate limits. "
+        "Failed series are retried with backoff.\n"
         "Do not commit var/backtest_cache or var/backtest_out — they are gitignored under var/.\n"
     )
 

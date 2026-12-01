@@ -38,7 +38,8 @@ def _clean(v):
 
 def evaluate_snapshot(snap: MarketSnapshot, spec: Spec, ledger: PaperLedger | None = None,
                       color_rule: ColorRule | None = None,
-                      entry_bias_rule: ColorRule | None = None) -> Dict[str, StockDetail]:
+                      entry_bias_rule: ColorRule | None = None, *,
+                      require_liquid_contract: bool = True) -> Dict[str, StockDetail]:
     ledger = ledger or PaperLedger()
     if color_rule is None or entry_bias_rule is None:
         cr, er = resolve_rules()
@@ -52,14 +53,15 @@ def evaluate_snapshot(snap: MarketSnapshot, spec: Spec, ledger: PaperLedger | No
     for sym, sd in snap.symbols.items():
         try:
             out[sym] = _evaluate_symbol(sym, sd, snap, spec, nctx, sec_ctx, nstate, lookback, ledger,
-                                        color_rule, entry_bias_rule)
+                                        color_rule, entry_bias_rule, require_liquid_contract)
         except Exception as exc:  # bad/short data for one symbol must not kill the refresh
             log.exception("evaluation failed for %s", sym)
             snap.errors[sym] = f"evaluation failed: {type(exc).__name__}: {exc}"
     return out
 
 
-def _evaluate_symbol(sym, sd, snap, spec, nctx, sec_ctx, nstate, lookback, ledger, color_rule, entry_bias_rule):
+def _evaluate_symbol(sym, sd, snap, spec, nctx, sec_ctx, nstate, lookback, ledger, color_rule, entry_bias_rule,
+                     require_liquid_contract=True):
     c = InstrumentCtx(sd.intraday, sd.daily, snap.session_date, snap.as_of, True)
     m = MarketCtx(snap=snap, sym=sd, nifty=nctx, sector=sec_ctx.get(sd.sector_index or ""), lookback=lookback)
     signals: List[StrategySignal] = []
@@ -78,7 +80,8 @@ def _evaluate_symbol(sym, sd, snap, spec, nctx, sec_ctx, nstate, lookback, ledge
                                       trigger=trig, trigger_bars_ago=ev.trigger_bars_ago if trig else None,
                                       values={k: _clean(v) for k, v in ev.values.items()}))
     bias = bias_summary(signals, color_rule)
-    entry = entry_decision(sym, signals, bias, c, snap, spec, nstate, ledger, walls, entry_bias_rule)
+    entry = entry_decision(sym, signals, bias, c, snap, spec, nstate, ledger, walls, entry_bias_rule,
+                           require_liquid_contract=require_liquid_contract)
     last = c.last
     prev_close = float(c.daily["close"].iloc[-1])
     return StockDetail(symbol=sym, sector=sd.sector, ltp=round(float(last["close"]), 2),

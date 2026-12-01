@@ -77,6 +77,8 @@ class TradeGrade:
     move_1515_pct: Optional[float] = None
     mfe_pct: Optional[float] = None        # max favorable excursion until 15:15
     mae_pct: Optional[float] = None        # max adverse excursion until 15:15
+    # "skipped" on backtest entries (no historical chain). Blank for strategy fires.
+    contract_check: str = ""
     notes: str = ""
 
 
@@ -149,7 +151,7 @@ def next_open(bars: pd.DataFrame, as_of: datetime, until: datetime) -> Optional[
 
 def grade_trade(*, symbol: str, kind: str, direction: str, session_date: date, as_of: datetime,
                 bars: pd.DataFrame, cfg: BacktestConfig, strategies_agreeing: Iterable[str] = (),
-                color: str = "", bias=None, notes: str = "") -> TradeGrade:
+                color: str = "", bias=None, notes: str = "", contract_check: str = "") -> TradeGrade:
     as_of = _aware(as_of)
     until = session_cutoff(session_date, cfg.exit_time)
     atr = _atr_at(bars, as_of, cfg.atr_period)
@@ -224,6 +226,7 @@ def grade_trade(*, symbol: str, kind: str, direction: str, session_date: date, a
         move_1515_pct=_rnd(move_1515),
         mfe_pct=_rnd(mfe),
         mae_pct=_rnd(mae),
+        contract_check=contract_check,
         notes=notes,
     )
 

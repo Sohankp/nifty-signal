@@ -1,20 +1,27 @@
-"""Replay every closed 5m bar and record engine output + graded trades."""
+"""Replay every closed 5m bar and record engine output + graded trades.
+
+The liquid-contract check is skipped (``require_liquid_contract=False``). Every
+other Entry Possible gate is the live gate. Option-chain history is not synthesized.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 from ..engine.aggregate import PaperLedger
 from ..engine.color_rule import resolve_rules
 from ..engine.runner import evaluate_snapshot
 from ..engine.spec import Spec
-from ..market_calendar import IST, session_bar_starts
+from ..market_calendar import session_bar_starts
 from ..models import StockDetail
 from .config import BacktestConfig
+from .gates import classify_checks
 from .grade import TradeGrade, dedupe_runs, grade_trade, session_cutoff
 from .snapshot import CHAIN_NA_REASON, build_snapshot
 from .store import BarStore
+
+CONTRACT_SKIPPED = "skipped"
 
 
 def _bar_closes(session_date, cfg: BacktestConfig) -> list[datetime]:
@@ -28,6 +35,15 @@ def _bar_closes(session_date, cfg: BacktestConfig) -> list[datetime]:
         if cfg.bar_from <= ct <= cfg.bar_to:
             out.append(close)
     return out
+
+
+def _grade_notes(as_of: datetime, until: datetime, tail: str) -> str:
+    parts = []
+    if as_of >= until:
+        parts.append("signal at or after 15:15 cutoff")
+    if tail:
+        parts.append(tail)
+    return "; ".join(parts)
 
 
 def _force_chain_na(detail: StockDetail) -> None:
@@ -56,6 +72,14 @@ class BarRecord:
     states: Dict[str, str]          # strategy id -> state
     triggers: Dict[str, Optional[str]]
     reasons: Dict[str, str]
+    # Entry-bias diagnostics. entry_side stays None unless Entry Possible is true;
+    # bias_side is the CALL/PUT the bias rule produced even when a later gate blocks.
+    entry_bias_passed: bool = False
+    bias_side: str = ""
+    first_failed_gate: str = ""
+    first_failed_detail: str = ""
+    gates: Dict[str, bool] = field(default_factory=dict)
+    except_triggers: bool = False
 
 
 @dataclass
@@ -63,46 +87,70 @@ class ReplayResult:
     bars: List[BarRecord] = field(default_factory=list)
     entry_trades: List[TradeGrade] = field(default_factory=list)
     strategy_trades: List[TradeGrade] = field(default_factory=list)
+    # Bars that cleared every entry gate except the trigger-count gate.
+    trigger_relaxed_trades: List[TradeGrade] = field(default_factory=list)
     sessions: List[str] = field(default_factory=list)
+    excluded: List[tuple] = field(default_factory=list)   # (iso date, reason)
     errors: List[str] = field(default_factory=list)
+    data_gaps: list = field(default_factory=list)
+    contract_check_skipped: bool = True
 
 
 def replay(store: BarStore, spec: Spec, cfg: BacktestConfig, settings=None) -> ReplayResult:
     color_rule, entry_rule = resolve_rules(settings)
     symbols = list(cfg.symbols) if cfg.symbols else [c["symbol"] for c in store.constituents]
-    sessions = store.sessions_in(cfg.start_date, cfg.end_date)
-    result = ReplayResult(sessions=[d.isoformat() for d in sessions])
+    found = store.sessions_in(cfg.start_date, cfg.end_date)
+    kept, excluded = store.partition_sessions(found, cfg.min_session_bars)
+    result = ReplayResult(
+        sessions=[d.isoformat() for d in kept],
+        excluded=[(d.isoformat(), why) for d, why in excluded],
+        data_gaps=store.series_gaps(symbols, include_futures=True),
+        contract_check_skipped=True,
+    )
+    sessions = kept
     # ledger stays empty, matching the live app (it is never incremented from the journal).
     ledger = PaperLedger()
 
     for d in sessions:
         closes = _bar_closes(d, cfg)
-        # per-symbol flags across the day for de-dupe
+        # per-symbol flags across the day for de-dupe (aligned with ``closes``)
         ep_flags: Dict[str, List[bool]] = {s: [] for s in symbols}
         ep_meta: Dict[str, List[Optional[StockDetail]]] = {s: [] for s in symbols}
-        strat_run: Dict[tuple, List[bool]] = {}  # (sym, sid, direction) later
+        xt_flags: Dict[str, List[bool]] = {s: [] for s in symbols}
         # collect first, grade after the day's bars are known (path needs the full session)
         day_records: List[BarRecord] = []
 
         for as_of in closes:
             try:
                 snap = build_snapshot(store, d, as_of, symbols)
-                ev = evaluate_snapshot(snap, spec, ledger, color_rule, entry_rule)
+                # Live default is require_liquid_contract=True. Replay skips only that gate.
+                ev = evaluate_snapshot(snap, spec, ledger, color_rule, entry_rule,
+                                       require_liquid_contract=False)
             except Exception as exc:  # noqa: BLE001
                 result.errors.append(f"{d} {as_of.strftime('%H:%M')}: {type(exc).__name__}: {exc}")
                 for s in symbols:
                     ep_flags[s].append(False)
                     ep_meta[s].append(None)
+                    xt_flags[s].append(False)
                 continue
             for s in symbols:
                 det = ev.get(s)
                 if det is None:
                     ep_flags[s].append(False)
                     ep_meta[s].append(None)
+                    xt_flags[s].append(False)
                     continue
                 _force_chain_na(det)
+                flags, first, first_detail, except_triggers = ({}, "", "", False)
+                if det.entry is not None:
+                    flags, first, first_detail, except_triggers = classify_checks(det.entry.checks)
+                except_triggers = bool(except_triggers and not det.entry_possible)
                 ep_flags[s].append(bool(det.entry_possible))
                 ep_meta[s].append(det)
+                xt_flags[s].append(except_triggers)
+                bias_side = ""
+                if det.entry is not None and det.entry.side:
+                    bias_side = det.entry.side
                 rec = BarRecord(
                     session_date=d.isoformat(),
                     as_of=as_of.isoformat(),
@@ -118,6 +166,12 @@ def replay(store: BarStore, spec: Spec, cfg: BacktestConfig, settings=None) -> R
                     states={st.id: st.state for st in det.strategies},
                     triggers={st.id: st.trigger for st in det.strategies},
                     reasons={st.id: st.reason for st in det.strategies},
+                    entry_bias_passed=bool(flags.get("bias")),
+                    bias_side=bias_side,
+                    first_failed_gate="" if det.entry_possible else first,
+                    first_failed_detail="" if det.entry_possible else first_detail,
+                    gates=flags,
+                    except_triggers=except_triggers,
                 )
                 day_records.append(rec)
                 result.bars.append(rec)
@@ -143,9 +197,29 @@ def replay(store: BarStore, spec: Spec, cfg: BacktestConfig, settings=None) -> R
                     strategies_agreeing=agreeing, color=det.color,
                     bias={"bullish": det.bias.bullish, "bearish": det.bias.bearish,
                           "neutral": det.bias.neutral, "na": det.bias.na},
-                    notes="" if as_of < until else "signal at or after 15:15 cutoff",
+                    notes=_grade_notes(as_of, until, "contract check skipped"),
+                    contract_check=CONTRACT_SKIPPED,
                 )
                 result.entry_trades.append(g)
+
+            xt_starts = dedupe_runs(xt_flags[s], cfg.cooldown_bars)
+            closes = _bar_closes(d, cfg)
+            for i in xt_starts:
+                det = ep_meta[s][i]
+                if det is None or det.entry is None or not det.entry.side:
+                    continue
+                as_of = closes[i] if i < len(closes) else det.as_of
+                g = grade_trade(
+                    symbol=s, kind="entry_except_triggers", direction=det.entry.side,
+                    session_date=d, as_of=as_of, bars=bars, cfg=cfg,
+                    strategies_agreeing=list(det.entry.fired_triggers) if det.entry else [],
+                    color=det.color,
+                    bias={"bullish": det.bias.bullish, "bearish": det.bias.bearish,
+                          "neutral": det.bias.neutral, "na": det.bias.na},
+                    notes=_grade_notes(as_of, until, "trigger gate ignored; contract check skipped"),
+                    contract_check=CONTRACT_SKIPPED,
+                )
+                result.trigger_relaxed_trades.append(g)
 
             # Strategy fires: Entry/Both with trigger on this bar (trigger_bars_ago == 0);
             # Bias-only: first bar of a consecutive Bullish or Bearish run (de-duped).
