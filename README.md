@@ -529,6 +529,28 @@ API: `GET` / `POST /journal`, `GET /journal/stats`, `PATCH` / `DELETE /journal/{
 | Lot sizes | not used yet | Read the live NSE market-lot file when you add sizing |
 | Exchange holidays | `app/market_calendar.py` | Not modelled. Expiry holiday shifts are also ignored |
 
+## One-month strategy backtest
+
+This is a **separate** tool. It does not change the live app's strategies, colour rule, or Entry Possible thresholds. It replays the same engine (`evaluate_snapshot`) on historical 5-minute bars and grades signals on the **underlying** price. Option P&L is not computed, because there is no historical option-premium series in this data set. The option-chain strategy is always `NA` (`no historical data`); chains are never synthesized.
+
+From the repo root, with a valid Upstox token already in `var/upstox_token.json` (or `UPSTOX_ACCESS_TOKEN` in `.env`):
+
+```bash
+python scripts/backtest.py --days 22
+```
+
+That window ends at the last weekday strictly before today (Asia/Kolkata). Bars are cached in `var/backtest_cache/` so a rerun of the same window makes zero API calls. Reports land in `var/backtest_out/`:
+
+- `summary.txt` — fire-rates (Bullish / Bearish / Neutral / NA per strategy), Entry Possible frequency and win rates, breakdowns by time of day and direction
+- `trades_entry.csv` — one row per de-duplicated Entry Possible trade
+- `trades_strategy.csv` — one row per de-duplicated individual strategy fire
+- `bars.csv` — every evaluated symbol-bar
+- `config.json` — the exact grading knobs used
+
+Useful flags: `--end-date YYYY-MM-DD`, `--symbols RELIANCE,TCS`, `--atr-target 1.0 --atr-stop 1.0`, `--pct-target 0.5 --pct-stop 0.3`, `--cooldown-bars 0`, `--source mock` (offline, uses the synthetic provider), `--force-fetch` (ignore the cache). A first Upstox run downloads about two months of 5m bars (replay plus warm-up) and about a year of daily bars, and respects the existing client rate limiter and the 1-month-per-call 5m cap. `var/` is gitignored.
+
+Without a usable token the command exits with instructions instead of inventing results.
+
 ## Project structure
 ```
 app/
@@ -548,6 +570,7 @@ app/
     color_rule.py      colour presets (strict / balanced) and the entry-bias rule
     aggregate.py       bias colour, Entry Possible gate, contract picker, paper ledger
     runner.py          evaluates a snapshot for all symbols
+  backtest/            one-month replay + grading (does not change live rules)
   providers/
     base.py            provider interface + data contracts
     mock.py            seeded synthetic market (default)
@@ -559,6 +582,7 @@ app/
 scripts/
   upstox_login.py      daily token helper (CLI)
   upstox_check.py      live connectivity check (RELIANCE quote + candle counts)
+  backtest.py          one-month strategy backtest (see section above)
   data/
     nifty50_strategy_spec.json
     nifty50_constituents.json
