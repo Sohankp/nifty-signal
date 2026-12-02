@@ -10,7 +10,7 @@ from pathlib import Path
 from ..config import PROJECT_DIR, Settings, get_settings
 from ..engine.spec import load_spec
 from .config import BacktestConfig, default_end_date
-from .fetch import cache_covers, credential_status, load_or_fetch, store_from_mock
+from .fetch import cache_covers, cache_dir_for, credential_status, load_or_fetch, store_from_mock
 from .replay import replay
 from .report import write_reports
 from .store import BarStore
@@ -55,6 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-session-bars", type=int, default=60,
                    help="Drop sessions with fewer than this many 5m bars (a normal session has 75). "
                         "Weekend dates are always dropped. Default 60.")
+    p.add_argument("--max-rps", type=float, default=0,
+                   help="Cap historical requests per second in this process. "
+                        "0 keeps only the client's own limiter. The live app does not share that limiter.")
+    p.add_argument("--concurrency", type=int, default=0,
+                   help="Max in-flight historical requests for this download. 0 keeps the provider default.")
     p.add_argument("--log-level", default="INFO")
     return p
 
@@ -83,16 +88,17 @@ def main(argv: list[str] | None = None) -> int:
         force_fetch=args.force_fetch,
         refetch_missing=args.refetch_missing,
         min_session_bars=args.min_session_bars,
+        max_rps=args.max_rps,
+        concurrency=args.concurrency,
     )
     creds = credential_status(settings)
     source = args.source
     if source == "auto":
-        # Cache that already covers the window counts as runnable without a live token.
-        cached = None if args.force_fetch else BarStore.load(cfg.cache_dir)
+        # Only an Upstox cache counts. A mock cache must not become the live run.
+        cached = None if args.force_fetch else BarStore.load(cache_dir_for(cfg))
         cache_ok = cache_covers(cached, cfg)
         if cache_ok:
-            source = "upstox" if (cached.meta or {}).get("source") == "upstox" else "mock"
-            # load_or_fetch will take the cache path; source is only for a miss.
+            source = "upstox"
         elif creds["usable"]:
             source = "upstox"
         else:
@@ -101,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg.source = source  # type: ignore[assignment]
 
     if source == "upstox" and not creds["usable"]:
-        cached = None if args.force_fetch else BarStore.load(cfg.cache_dir)
+        cached = None if args.force_fetch else BarStore.load(cache_dir_for(cfg))
         cache_ok = cache_covers(cached, cfg)
         if not cache_ok:
             _print_need_token(creds, cfg)

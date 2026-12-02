@@ -67,27 +67,60 @@ def _outcome_block(trades: List[TradeGrade], label: str, field: str) -> List[str
 
 
 def _completeness_lines(result: ReplayResult) -> List[str]:
-    gaps = list(getattr(result, "data_gaps", []) or [])
+    rows = list(getattr(result, "coverage", []) or [])
     lines = ["DATA COMPLETENESS"]
-    if not gaps:
-        lines.append("  complete. Equity 5m and daily, Nifty 5m and daily, India VIX, "
-                     "sector-index 5m and daily, and stock futures 5m are present.")
-        lines.append("  No strategy is running on a missing series.")
+    if not rows:
+        gaps = list(getattr(result, "data_gaps", []) or [])
+        if not gaps:
+            lines.append("  no coverage rows were recorded for this run.")
+            return lines
+        lines.append(f"  {len(gaps)} series still missing after this run:")
+        for g in gaps:
+            strat = ", ".join(g.strategies) if g.strategies else "no strategy reads this series"
+            lines.append(f"  - {g.kind} {g.name}: {g.note} [{strat}]")
         return lines
-    lines.append(f"  {len(gaps)} series still missing after this run:")
+    total = max((r.total for r in rows if r.kind.endswith("_5m") or r.kind == "vix_5m" or r.kind == "nifty_5m"), default=0)
+    lines.append(f"  replay weekdays checked: {total}")
+    from collections import defaultdict
+    grouped: Dict[str, list] = defaultdict(list)
+    for row in rows:
+        grouped[row.kind].append(row)
     affected = []
-    for g in gaps:
-        strat = ", ".join(g.strategies) if g.strategies else "no strategy reads this series"
-        lines.append(f"  - {g.kind} {g.name}: {g.note} [{strat}]")
-        for s in g.strategies:
-            if s not in affected:
-                affected.append(s)
+    for kind, items in grouped.items():
+        ok = [r for r in items if r.adequate and not r.failed_reason]
+        thin = [r for r in items if not r.adequate and not r.failed_reason]
+        failed = [r for r in items if r.failed_reason]
+        if ok:
+            lines.append(f"  {kind}: {len(ok)} series cover the window")
+        for r in thin[:8]:
+            unit = "daily rows" if "daily" in r.kind else "sessions"
+            strat = ", ".join(r.strategies) if r.strategies else "no strategy reads this series"
+            lines.append(f"  - {r.kind} {r.name}: {r.hit}/{r.total} {unit}; {r.note} [{strat}]")
+            for s in r.strategies:
+                if s not in affected:
+                    affected.append(s)
+        if len(thin) > 8:
+            lines.append(f"  - {kind}: {len(thin) - 8} more series are short of most sessions")
+            for r in thin[8:]:
+                for s in r.strategies:
+                    if s not in affected:
+                        affected.append(s)
+        for r in failed:
+            lines.append(f"  - {r.kind} {r.name}: tried and failed ({r.failed_reason}); "
+                         "not retried unless --refetch-missing or --force-fetch")
+            for s in r.strategies:
+                if s not in affected:
+                    affected.append(s)
     if affected:
         lines.append("  strategies affected: " + ", ".join(affected))
-    else:
+    elif any(not r.adequate or r.failed_reason for r in rows):
         lines.append("  strategies affected: none (see the notes above for gates that change)")
-    lines.append("  Re-run with --refetch-missing to download only the missing series. "
-                 "Stop the live app during that download so it does not share the Upstox rate budget.")
+    else:
+        lines.append("  required series cover most replay weekdays. "
+                     "A 5m series needs bars on more than half of those weekdays; "
+                     "a non-empty frame from a single session does not count.")
+    if any(r.failed_reason for r in rows):
+        lines.append("  Tried-and-failed series stay recorded and do not block an offline rerun.")
     return lines
 
 
@@ -143,7 +176,9 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
     lines.append(f"  sessions actually replayed: {len(result.sessions)} -> {', '.join(result.sessions)}")
     lines.append(f"  Excluded (weekend dates, and sessions with fewer than {cfg.min_session_bars} "
                  f"five-minute bars; a normal session has {BARS_PER_SESSION}, so a one-hour "
-                 f"Diwali Muhurat session is dropped):")
+                 f"Diwali Muhurat session is dropped). An excluded day's daily bar still sits in "
+                 f"the history, so the next session's PDH/PDL, CPR and gap use it as the previous "
+                 f"day, the same way the live app does:")
     if result.excluded:
         for d, why in result.excluded:
             lines.append(f"    {d}: {why}")
@@ -213,9 +248,10 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
         lines.extend("  " + x if i else x for i, x in enumerate(_outcome_block(result.entry_trades, label, field)))
     lines.append("")
 
-    lines.append("Trigger-relaxed bucket (every gate passed except the entry-trigger count)")
-    lines.append("  These bars are not Entry Possible. They show what the book would look like "
-                 "if the trigger rule were the only thing in the way.")
+    lines.append("Trigger-relaxed bucket (exactly one entry trigger, and it fired on this bar)")
+    lines.append("  The count gate needs two triggers. These bars passed every other gate, "
+                 "including candle strength, so that single trigger was on this bar. "
+                 "They are not Entry Possible.")
     lines.append(f"  de-duplicated bars graded = {len(result.trigger_relaxed_trades)}")
     for field, label in (("outcome_atr", "ATR race (entry at signal-bar close)"),
                          ("outcome_pct", "Percent race (entry at signal-bar close)")):
@@ -307,6 +343,25 @@ def write_bar_csv(path: Path, bars: List[BarRecord]) -> None:
             })
 
 
+def passed_gates_before_failure(gates: dict, first_failed: str, *, contract_skipped: bool = True) -> List[str]:
+    """Gates that passed before the first failure.
+
+    Later gates are not listed, even if their own check passed. The contract
+    check is recorded as ``skipped`` when the backtest did not require one.
+    """
+    out: List[str] = []
+    for key in FUNNEL_ORDER:
+        if key == first_failed:
+            break
+        if not gates.get(key):
+            continue
+        if key == "contract" and contract_skipped:
+            out.append("skipped")
+        else:
+            out.append(key)
+    return out
+
+
 def write_near_csv(path: Path, bars: List[BarRecord]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = ["session_date", "as_of", "symbol", "side", "color", "first_failed_gate",
@@ -317,7 +372,7 @@ def write_near_csv(path: Path, bars: List[BarRecord]) -> None:
         for r in bars:
             if not r.entry_bias_passed or not r.first_failed_gate:
                 continue
-            passed = [k for k in FUNNEL_ORDER if r.gates.get(k)]
+            passed = passed_gates_before_failure(r.gates, r.first_failed_gate, contract_skipped=True)
             w.writerow({
                 "session_date": r.session_date,
                 "as_of": r.as_of,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,8 @@ from ..market_calendar import IST, prev_weekday
 from ..providers.mock import MockProvider
 from ..providers.upstox import candles_to_df, daily_from_candles, merge_bars
 from .config import BacktestConfig
-from .store import BarStore, _empty_5m, frame_ok
+from .store import (BarStore, _empty_5m, covers_most, daily_row_count, frame_dates, frame_ok,
+                    min_daily_rows, weekdays_between)
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +39,32 @@ def month_windows(start: date, end: date, span: int = _MAX_5M_SPAN_DAYS) -> List
 # sector series when the local rate budget was shared with the running app.
 FETCH_ATTEMPTS = 4
 FETCH_BACKOFF_BASE = 5.0
+
+
+class RequestPacer:
+    """Process-local cap. The live app's limiter does not span processes."""
+
+    def __init__(self, max_rps: float = 0.0, concurrency: int = 0):
+        self.min_gap = (1.0 / max_rps) if max_rps and max_rps > 0 else 0.0
+        self._sem = threading.BoundedSemaphore(concurrency) if concurrency and concurrency > 0 else None
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def acquire(self) -> None:
+        if self._sem is not None:
+            self._sem.acquire()
+        if self.min_gap <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next - now)
+            self._next = max(self._next, now) + self.min_gap
+        if delay:
+            time.sleep(delay)
+
+    def release(self) -> None:
+        if self._sem is not None:
+            self._sem.release()
 
 
 def fetch_many(provider, fn: Callable, keys: List, *, attempts: int = FETCH_ATTEMPTS,
@@ -85,16 +113,84 @@ def fetch_many(provider, fn: Callable, keys: List, *, attempts: int = FETCH_ATTE
     return found, errors
 
 
+def _source_compatible(store: BarStore, cfg: BacktestConfig) -> bool:
+    """Mock and Upstox caches are not interchangeable. Auto never accepts mock."""
+    src = (store.meta or {}).get("source")
+    want = cfg.source
+    if want == "auto":
+        return src == "upstox"
+    if src in ("mock", "upstox") and want in ("mock", "upstox") and src != want:
+        return False
+    return True
+
+
+def cache_dir_for(cfg: BacktestConfig) -> Path:
+    """Upstox stays in ``cache_dir``. Mock writes to ``cache_dir/mock`` so it cannot overwrite it."""
+    base = Path(cfg.cache_dir)
+    if cfg.source == "mock":
+        return base if base.name == "mock" else base / "mock"
+    return base
+
+
 def cache_covers(store: Optional[BarStore], cfg: BacktestConfig) -> bool:
     """True when the cache can satisfy this run with zero API calls."""
     if store is None or cfg.force_fetch:
         return False
+    if not _source_compatible(store, cfg):
+        return False
     symbols = list(cfg.symbols) if cfg.symbols else None
     if not store.is_complete(cfg.start_date, cfg.end_date, symbols):
         return False
-    if cfg.refetch_missing and store.series_gaps(symbols, include_futures=True):
+    warm = store.covered_bounds()[0]
+    # A stored Upstox warmup that starts after the requested warmup does not cover
+    # indicators. Mock history is whatever the synthetic provider built; it cannot
+    # be extended by another download of the same provider.
+    if (store.meta.get("source") != "mock" and store.meta.get("warmup_start")
+            and warm is not None and warm > warmup_start(cfg)):
         return False
+    if cfg.refetch_missing:
+        if store.failed_map():
+            return False
+        if store.series_gaps(symbols, include_futures=True, replay_start=cfg.start_date,
+                             replay_end=cfg.end_date, include_failed=True):
+            return False
     return True
+
+
+def download_action(store: BarStore, df, sessions: List[date], ident: str,
+                    cfg: BacktestConfig, ranges: List[Tuple[date, date]]) -> str:
+    """``skip``, ``extend``, or ``full``.
+
+    A series recorded in ``failed_series`` is skipped unless this run asked to
+    retry (``--refetch-missing`` or ``--force-fetch``). A series that already
+    covers the old window is extended, not re-downloaded, when the end date moves.
+    """
+    if ident in store.failed_map() and not (cfg.refetch_missing or cfg.force_fetch):
+        return "skip"
+    old0, old1 = store.covered_bounds()
+    if ranges and old0 is not None and old1 is not None and frame_ok(df):
+        old_sessions = weekdays_between(old0, old1)
+        held = [d for d in sessions if old0 <= d <= old1]
+        if covers_most(df, old_sessions or held) and not covers_most(df, sessions):
+            return "extend"
+    if store.replay_window_covered(cfg.start_date, cfg.end_date) and (
+            covers_most(df, sessions) if sessions else frame_ok(df)):
+        return "skip"
+    return "full"
+
+
+def stock_symbols_to_fetch(cfg: BacktestConfig, store: BarStore, symbols: List[str]) -> List[str]:
+    """Stock futures are downloaded only with ``--refetch-missing``."""
+    if not cfg.refetch_missing:
+        return []
+    sessions = weekdays_between(cfg.start_date, cfg.end_date)
+    ranges = store.missing_ranges(warmup_start(cfg), cfg.end_date)
+    out = []
+    for sym in symbols:
+        action = download_action(store, store.fut_5m.get(sym), sessions, f"fut_5m:{sym}", cfg, ranges)
+        if action != "skip":
+            out.append(sym)
+    return out
 
 
 def warmup_start(cfg: BacktestConfig) -> date:
@@ -134,6 +230,11 @@ def store_from_mock(settings: Settings, cfg: BacktestConfig) -> BarStore:
     store.vix_5m = snap.vix.copy() if snap.vix is not None else _empty_5m()
     if want:
         store.constituents = [c for c in store.constituents if c["symbol"] in want]
+    days = sorted({d for df in store.equity_5m.values() for d in frame_dates(df)})
+    if days:
+        store.meta["warmup_start"] = days[0].isoformat()
+        store.meta["replay_start"] = days[0].isoformat()
+        store.meta["replay_end"] = days[-1].isoformat()
     return store
 
 
@@ -173,11 +274,18 @@ def credential_status(settings: Settings) -> dict:
 
 # --------------------------------------------------------------------------- Upstox fetch
 def _historical_chunked(client, key: str, unit: str, interval: int,
-                        start: date, end: date, span: int) -> pd.DataFrame:
+                        start: date, end: date, span: int,
+                        empty_notes: Optional[List[str]] = None) -> pd.DataFrame:
     frames = []
     for a, b in month_windows(start, end, span):
         raw = client.historical_candles(key, unit, interval, b.isoformat(), a.isoformat())
-        frames.append(candles_to_df(raw or []))
+        df = candles_to_df(raw or [])
+        if not frame_ok(df):
+            msg = f"empty {unit}/{interval} chunk {a.isoformat()}..{b.isoformat()} for {key}"
+            log.warning("historical candles: %s", msg)
+            if empty_notes is not None:
+                empty_notes.append(msg)
+        frames.append(df)
     return merge_bars(*frames)
 
 
@@ -228,10 +336,23 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
     daily_from = end - timedelta(days=cfg.daily_lookback_days)
 
     provider = UpstoxProvider(settings, start_feed=False)
+    if cfg.concurrency and cfg.concurrency > 0:
+        provider.s = settings.model_copy(update={"UPSTOX_MAX_CONCURRENCY": int(cfg.concurrency)})
+    pacer = RequestPacer(cfg.max_rps, cfg.concurrency)
     try:
         provider.master.ensure()
         master = provider.master
         client = provider.client
+        _raw_hist = client.historical_candles
+
+        def _paced_hist(key, unit, interval, to_date, from_date):
+            pacer.acquire()
+            try:
+                return _raw_hist(key, unit, interval, to_date, from_date)
+            finally:
+                pacer.release()
+
+        client.historical_candles = _paced_hist
         file_constituents = json.loads(Path(settings.CONSTITUENTS_PATH).read_text())["constituents"]
         refetched: List[str] = []
 
@@ -266,14 +387,44 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
                 planned.append(d)
             d += timedelta(days=1)
 
+        empty_notes: List[str] = list(store.meta.get("empty_chunks") or [])
+        sessions = weekdays_between(cfg.start_date, end)
+        ranges = store.missing_ranges(start, end) if existing is not None else []
+        failed = store.meta.setdefault("failed_series", {})
+
+        def _mark_fail(ident: str, err: BaseException) -> None:
+            reason = f"{type(err).__name__}: {err}"
+            failed[ident] = {"reason": reason, "at": datetime.now(IST).isoformat()}
+            warnings.append(f"{ident}: {reason}")
+
+        def _mark_ok(ident: str) -> None:
+            failed.pop(ident, None)
+            refetched.append(ident)
+
         def get5(key: str) -> pd.DataFrame:
-            return _historical_chunked(client, key, "minutes", 5, start, end, _MAX_5M_SPAN_DAYS)
+            return _historical_chunked(client, key, "minutes", 5, start, end, _MAX_5M_SPAN_DAYS, empty_notes)
+
+        def get5_extend(key: str) -> pd.DataFrame:
+            parts = [_historical_chunked(client, key, "minutes", 5, a, b, _MAX_5M_SPAN_DAYS, empty_notes)
+                     for a, b in ranges]
+            return merge_bars(*parts)
 
         def getd(key: str) -> pd.DataFrame:
             raw = client.historical_candles(key, "days", 1, end.isoformat(), daily_from.isoformat())
             return daily_from_candles(candles_to_df(raw or []))
 
-        # --- equities (skip series the cache already holds)
+        def _partition(bucket, names_keys, kind: str):
+            """Split instrument keys into extend vs full downloads. Returns (extend, full)."""
+            ext, full = [], []
+            for name, key in names_keys:
+                action = download_action(store, bucket.get(name), sessions, f"{kind}:{name}", cfg, ranges)
+                if action == "extend":
+                    ext.append((name, key))
+                elif action == "full":
+                    full.append((name, key))
+            return ext, full
+
+        # --- equities (skip series the cache already holds, extend when the end date moves)
         eq_keys = {}
         for c in constituents:
             k = master.equity_key(c["symbol"])
@@ -282,27 +433,67 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
                 continue
             eq_keys[c["symbol"]] = k
         key_to_sym = {v: k for k, v in eq_keys.items()}
-        need5 = [k for sym, k in eq_keys.items() if not frame_ok(store.equity_5m.get(sym))]
-        needd = [k for sym, k in eq_keys.items() if not frame_ok(store.equity_daily.get(sym))]
-        eq5, err5 = fetch_many(provider, get5, need5)
-        eqd, errd = fetch_many(provider, getd, needd)
+        ext5, full5 = _partition(store.equity_5m, list(eq_keys.items()), "equity_5m")
+        # Daily frames use a date column, so covers_most (which reads ts) does not apply.
+        ext_d, full_d = [], []
+        need_rows = min_daily_rows(len(sessions))
+        for sym, key in eq_keys.items():
+            ident = f"equity_daily:{sym}"
+            if ident in failed and not (cfg.refetch_missing or cfg.force_fetch):
+                continue
+            if daily_row_count(store.equity_daily.get(sym)) >= need_rows and not ranges:
+                continue
+            if daily_row_count(store.equity_daily.get(sym)) >= need_rows and ranges:
+                ext_d.append((sym, key))
+            else:
+                full_d.append((sym, key))
+
+        eq5, err5 = fetch_many(provider, get5_extend if ranges else get5, [k for _, k in ext5])
+        # Extension calls return only the new span; merge. Full calls replace.
         for key, df in eq5.items():
             sym = key_to_sym[key]
-            store.equity_5m[sym] = df
-            refetched.append(f"equity_5m:{sym}")
+            store.equity_5m[sym] = merge_bars(store.equity_5m.get(sym), df)
+            if frame_ok(store.equity_5m.get(sym)):
+                _mark_ok(f"equity_5m:{sym}")
+            else:
+                _mark_fail(f"equity_5m:{sym}", RuntimeError("empty series"))
         for key, err in err5.items():
-            warnings.append(f"{key_to_sym[key]} 5m: {type(err).__name__}: {err}")
+            _mark_fail(f"equity_5m:{key_to_sym[key]}", err)
+        full5_keys = [k for _, k in full5]
+        eq5b, err5b = fetch_many(provider, get5, full5_keys)
+        for key, df in eq5b.items():
+            sym = key_to_sym[key]
+            store.equity_5m[sym] = df
+            if frame_ok(df):
+                _mark_ok(f"equity_5m:{sym}")
+            else:
+                _mark_fail(f"equity_5m:{sym}", RuntimeError("empty series"))
+        for key, err in err5b.items():
+            _mark_fail(f"equity_5m:{key_to_sym[key]}", err)
+
+        eqd, errd = fetch_many(provider, getd, [k for _, k in full_d + ext_d])
         for key, df in eqd.items():
             sym = key_to_sym[key]
-            store.equity_daily[sym] = df
-            refetched.append(f"equity_daily:{sym}")
+            prev = store.equity_daily.get(sym)
+            store.equity_daily[sym] = df if not frame_ok(prev) else (
+                pd.concat([prev, df], ignore_index=True).drop_duplicates("date", keep="last")
+                if "date" in getattr(df, "columns", []) else df)
+            if frame_ok(store.equity_daily.get(sym)):
+                _mark_ok(f"equity_daily:{sym}")
+            else:
+                _mark_fail(f"equity_daily:{sym}", RuntimeError("empty series"))
         for key, err in errd.items():
-            warnings.append(f"{key_to_sym[key]} daily: {type(err).__name__}: {err}")
+            _mark_fail(f"equity_daily:{key_to_sym[key]}", err)
 
-        # --- stock futures (only underlyings whose series is missing)
-        stock_need = [c["symbol"] for c in constituents if not frame_ok(store.fut_5m.get(c["symbol"]))]
-        nifty5_need = not frame_ok(store.fut_5m.get("NIFTY"))
-        nifty_d_need = not frame_ok(store.nifty_daily)
+        # --- stock futures only when --refetch-missing; Nifty is always required
+        syms = [c["symbol"] for c in constituents]
+        stock_need = stock_symbols_to_fetch(cfg, store, syms)
+        nifty_action = download_action(
+            store, store.fut_5m.get("NIFTY"), sessions, "nifty_5m:NIFTY", cfg, ranges)
+        nifty5_need = nifty_action != "skip"
+        nifty_failed = "nifty_daily:NIFTY" in failed and not (cfg.refetch_missing or cfg.force_fetch)
+        nifty_d_need = (not nifty_failed) and (
+            daily_row_count(store.nifty_daily) < need_rows or bool(ranges))
         fut_keys: Dict[str, set[str]] = {}
         bars_by_key: Dict[str, pd.DataFrame] = {}
         if stock_need or nifty5_need or nifty_d_need:
@@ -334,8 +525,11 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
             for underlying in sorted(download_under):
                 store.fut_5m[underlying] = _stitch_near_month(
                     master, underlying, actual_sessions, bars_by_key, None, warnings)
+                ident = "nifty_5m:NIFTY" if underlying == "NIFTY" else f"fut_5m:{underlying}"
                 if frame_ok(store.fut_5m.get(underlying)):
-                    refetched.append(f"fut_5m:{underlying}")
+                    _mark_ok(ident)
+                else:
+                    _mark_fail(ident, RuntimeError("empty futures series"))
 
         # Nifty index as fallback when the future cannot be stitched. Skipped when the
         # cache already has a Nifty 5m series.
@@ -398,46 +592,82 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
                     store.meta["nifty_source"] = "index"
                     store.meta["nifty_has_volume"] = False
             if frame_ok(store.nifty_daily):
-                refetched.append("nifty_daily:NIFTY")
+                _mark_ok("nifty_daily:NIFTY")
+            else:
+                _mark_fail("nifty_daily:NIFTY", RuntimeError("empty Nifty daily"))
 
-        # --- VIX and sectors (only the names still missing)
+        # --- VIX and sectors (skip adequate series and ones that already failed)
         vix_key = master.index_key("INDIA VIX")
-        if vix_key and not frame_ok(store.vix_5m):
-            found, errs = fetch_many(provider, get5, [vix_key])
+        vix_action = download_action(store, store.vix_5m, sessions, "vix_5m:INDIA VIX", cfg, ranges)
+        if vix_key and vix_action != "skip":
+            fn = get5_extend if vix_action == "extend" and ranges else get5
+            found, errs = fetch_many(provider, fn, [vix_key])
             got = _take(found, errs, vix_key, "VIX", warnings)
             if got is not None:
-                store.vix_5m = got
-                refetched.append("vix_5m:INDIA VIX")
+                store.vix_5m = merge_bars(store.vix_5m, got) if vix_action == "extend" else got
+                _mark_ok("vix_5m:INDIA VIX")
+            elif errs.get(vix_key) is not None:
+                _mark_fail("vix_5m:INDIA VIX", errs[vix_key])
         sector_names = sorted({c.get("sector_index") for c in constituents if c.get("sector_index")})
-        need_s5 = [n for n in sector_names if not frame_ok(store.sector_5m.get(n))]
-        need_sd = [n for n in sector_names if not frame_ok(store.sector_daily.get(n))]
-        sec_keys = {}
-        for name in sorted(set(need_s5) | set(need_sd)):
+        sec_pairs = []
+        for name in sector_names:
             k = master.index_key(name)
             if k:
-                sec_keys[name] = k
+                sec_pairs.append((name, k))
             else:
                 warnings.append(f"sector {name}: not in instrument master")
-        if sec_keys:
-            k2n = {v: k for k, v in sec_keys.items()}
-            keys5 = [sec_keys[n] for n in need_s5 if n in sec_keys]
-            keysd = [sec_keys[n] for n in need_sd if n in sec_keys]
-            s5, e5 = fetch_many(provider, get5, keys5)
-            sd, ed = fetch_many(provider, getd, keysd)
-            for key, df in s5.items():
-                name = k2n[key]
-                store.sector_5m[name] = df
-                refetched.append(f"sector_5m:{name}")
-            for key, err in e5.items():
-                warnings.append(f"{k2n[key]} 5m: {type(err).__name__}: {err}")
-            for key, df in sd.items():
-                name = k2n[key]
-                store.sector_daily[name] = df
-                refetched.append(f"sector_daily:{name}")
-            for key, err in ed.items():
-                warnings.append(f"{k2n[key]} daily: {type(err).__name__}: {err}")
+        ext_s5, full_s5 = _partition(store.sector_5m, sec_pairs, "sector_5m")
+        need_sd = []
+        for name, key in sec_pairs:
+            ident = f"sector_daily:{name}"
+            if ident in failed and not (cfg.refetch_missing or cfg.force_fetch):
+                continue
+            if daily_row_count(store.sector_daily.get(name)) >= need_rows and not ranges:
+                continue
+            need_sd.append(name)
+        k2n = {key: name for name, key in sec_pairs}
+        s5, e5 = fetch_many(provider, get5_extend if ranges else get5, [k for _, k in ext_s5])
+        for key, df in s5.items():
+            name = k2n[key]
+            store.sector_5m[name] = merge_bars(store.sector_5m.get(name), df)
+            if frame_ok(store.sector_5m.get(name)):
+                _mark_ok(f"sector_5m:{name}")
+            else:
+                _mark_fail(f"sector_5m:{name}", RuntimeError("empty series"))
+        for key, err in e5.items():
+            _mark_fail(f"sector_5m:{k2n[key]}", err)
+        s5b, e5b = fetch_many(provider, get5, [k for _, k in full_s5])
+        for key, df in s5b.items():
+            name = k2n[key]
+            store.sector_5m[name] = df
+            if frame_ok(df):
+                _mark_ok(f"sector_5m:{name}")
+            else:
+                _mark_fail(f"sector_5m:{name}", RuntimeError("empty series"))
+        for key, err in e5b.items():
+            _mark_fail(f"sector_5m:{k2n[key]}", err)
+        keysd = [k for name, k in sec_pairs if name in need_sd]
+        sd, ed = fetch_many(provider, getd, keysd)
+        for key, df in sd.items():
+            name = k2n[key]
+            prev = store.sector_daily.get(name)
+            store.sector_daily[name] = df if not frame_ok(prev) else pd.concat(
+                [prev, df], ignore_index=True).drop_duplicates("date", keep="last")
+            if frame_ok(store.sector_daily.get(name)):
+                _mark_ok(f"sector_daily:{name}")
+            else:
+                _mark_fail(f"sector_daily:{name}", RuntimeError("empty series"))
+        for key, err in ed.items():
+            _mark_fail(f"sector_daily:{k2n[key]}", err)
 
         store.meta["warnings"] = warnings
+        store.meta["empty_chunks"] = empty_notes
+        store.meta["failed_series"] = failed
+        store.meta["source"] = "upstox"
+        prev_warm = store.meta.get("warmup_start")
+        store.meta["warmup_start"] = start.isoformat() if not prev_warm else min(str(prev_warm), start.isoformat())
+        store.meta["replay_start"] = cfg.start_date.isoformat()
+        store.meta["replay_end"] = end.isoformat()
         if fut_keys:
             prev = dict(store.meta.get("future_keys_resolved") or {})
             prev.update({u: sorted(ks) for u, ks in fut_keys.items() if ks})
@@ -453,23 +683,26 @@ def fetch_upstox(settings: Settings, cfg: BacktestConfig, existing: Optional[Bar
 def load_or_fetch(settings: Settings, cfg: BacktestConfig) -> BarStore:
     """Use a complete cache (zero API calls). A partial cache is filled, not treated as done.
 
-    Gap fills request only the missing series. ``--refetch-missing`` also fills stock
-    futures, which are reported but do not by themselves fail ``is_complete``.
+    Mock data is stored under ``cache_dir/mock`` and never replaces an Upstox cache.
+    Gap fills request only the missing series. Stock futures are fetched only with
+    ``--refetch-missing``. Tried-and-failed series do not force another download
+    until ``--refetch-missing`` or ``--force-fetch``.
     """
-    cfg.cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = None if cfg.force_fetch else BarStore.load(cfg.cache_dir)
+    dest = cache_dir_for(cfg)
+    dest.mkdir(parents=True, exist_ok=True)
+    cached = None if cfg.force_fetch else BarStore.load(dest)
     if cache_covers(cached, cfg):
-        log.info("backtest cache hit at %s (zero API calls)", cfg.cache_dir)
+        log.info("backtest cache hit at %s (zero API calls)", dest)
         cached.meta = {**cached.meta, "cache_hit": True}
         return cached
     if cfg.source == "mock":
         store = store_from_mock(settings, cfg)
-    elif cached is not None and not cfg.force_fetch:
-        log.info("backtest cache is partial at %s; fetching missing series only", cfg.cache_dir)
+    elif cached is not None and not cfg.force_fetch and _source_compatible(cached, cfg):
+        log.info("backtest cache is partial at %s; fetching missing series only", dest)
         store = fetch_upstox(settings, cfg, existing=cached)
         store.meta["cache_hit"] = False
     else:
         store = fetch_upstox(settings, cfg)
         store.meta["cache_hit"] = False
-    store.save(cfg.cache_dir)
+    store.save(dest)
     return store

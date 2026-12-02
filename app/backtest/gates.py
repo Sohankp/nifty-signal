@@ -74,6 +74,9 @@ def classify_checks(checks: Sequence) -> Tuple[Dict[str, bool], str, str, bool]:
             first = key
             detail = cg.detail or ""
     failed = {k for k, ok in flags.items() if not ok}
+    # Exactly one entry trigger, and it fired on this bar. The count gate needs two,
+    # so it is the only failure. Candle strength passed, which requires a trigger on
+    # this bar, so a zero-trigger bar cannot land here.
     except_triggers = bool(flags.get("bias")) and failed == {"triggers"}
     return flags, first, detail, except_triggers
 

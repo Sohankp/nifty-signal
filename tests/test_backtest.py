@@ -282,13 +282,15 @@ def test_mock_end_to_end_writes_reports(settings, spec, tmp_path):
         source="mock",
         symbols=["RELIANCE", "TCS", "INFY"],
     )
+    from app.backtest.fetch import cache_dir_for, load_or_fetch
     store = store_from_mock(settings, cfg)
-    store.save(cfg.cache_dir)
-    again = BarStore.load(cfg.cache_dir)
+    store.save(cache_dir_for(cfg))
+    again = BarStore.load(cache_dir_for(cfg))
     assert again is not None and "RELIANCE" in again.equity_5m
+    # The mock folder is not the Upstox cache.
+    assert not (cfg.cache_dir / "store.pkl").exists()
 
     # zero-API cache: load_or_fetch with mock and existing cache
-    from app.backtest.fetch import load_or_fetch
     cfg.force_fetch = False
     cached = load_or_fetch(settings, cfg)
     assert cached.meta.get("cache_hit") is True
@@ -633,5 +635,170 @@ def test_replay_grades_entries_when_only_the_contract_gate_would_fail(spec, monk
     text = (out / "summary.txt").read_text()
     assert "Entry gate funnel" in text
     assert "entry triggers" in text
+    assert "exactly one entry trigger" in text
     assert "Liquid-contract check: skipped" in text
     assert "avg MFE%" in text
+
+
+def test_cache_requires_date_coverage_and_flags_empty_chunks():
+    """A non-empty frame is not a complete window, and an empty month is recorded."""
+    from app.backtest.fetch import _historical_chunked
+
+    early = date(2026, 11, 20)
+    store = make_store(end=early, sessions=3, symbols=("AAA",))
+    cfg = BacktestConfig(days=3, end_date=date(2026, 11, 27), symbols=["AAA"], source="upstox")
+    assert not store.replay_window_covered(cfg.start_date, cfg.end_date)
+    assert not store.is_complete(cfg.start_date, cfg.end_date, ["AAA"])
+    ranges = store.missing_ranges(date(2026, 10, 1), date(2026, 11, 27))
+    assert ranges and ranges[-1][1] == date(2026, 11, 27)
+    assert ranges[-1][0] > early
+
+    covered = make_store(end=date(2026, 11, 27), sessions=5, symbols=("AAA",))
+    cfg_ok = BacktestConfig(days=5, end_date=date(2026, 11, 27), symbols=["AAA"], source="upstox")
+    assert covered.replay_window_covered(cfg_ok.start_date, cfg_ok.end_date)
+    # One session of futures is not "most" of the replay weekdays.
+    day = date(2026, 11, 27)
+    fut = covered.fut_5m["AAA"]
+    covered.fut_5m["AAA"] = fut[fut["ts"].dt.date == day].reset_index(drop=True)
+    rows = covered.coverage_rows(["AAA"], cfg_ok.start_date, cfg_ok.end_date, include_futures=True)
+    fut_row = next(r for r in rows if r.kind == "fut_5m" and r.name == "AAA")
+    assert fut_row.hit == 1 and fut_row.total >= 3 and not fut_row.adequate
+    assert "oi_buildup_futures" in fut_row.strategies
+
+    class _Empty:
+        def historical_candles(self, *_a, **_k):
+            return []
+
+    notes = []
+    df = _historical_chunked(_Empty(), "NSE_EQ|X", "minutes", 5, date(2026, 10, 1), date(2026, 11, 20), 27, notes)
+    assert df.empty and notes
+    assert any("empty" in n and "2026-10-01" in n for n in notes)
+
+
+def test_failed_series_do_not_block_an_offline_run(tmp_path, monkeypatch):
+    from app.backtest.cli import main
+    from app.backtest.fetch import cache_covers
+    from app.backtest.replay import ReplayResult
+    from app.config import Settings
+
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=5, symbols=("AAA", "BBB"))
+    store.meta["source"] = "upstox"
+    cfg = BacktestConfig(days=5, end_date=end, symbols=["AAA", "BBB"], source="upstox",
+                         cache_dir=tmp_path / "cache", out_dir=tmp_path / "out")
+    store.sector_5m.pop("NIFTY IT")
+    assert not store.is_complete(cfg.start_date, cfg.end_date, ["AAA", "BBB"])
+    store.meta["failed_series"] = {
+        "sector_5m:NIFTY IT": {"reason": "UpstoxRateLimitError: local rate budget exhausted"},
+    }
+    assert store.is_complete(cfg.start_date, cfg.end_date, ["AAA", "BBB"])
+    assert cache_covers(store, cfg)
+    # Not retried unless the flag is set.
+    cfg.refetch_missing = True
+    assert not cache_covers(store, cfg)
+    cfg.refetch_missing = False
+    store.save(cfg.cache_dir)
+
+    monkeypatch.setattr("app.backtest.cli.get_settings", lambda: Settings(DATA_MODE="mock", BACKGROUND_REFRESH=False))
+    monkeypatch.setattr("app.backtest.cli.credential_status", lambda _s: {
+        "env_file_present": False, "token_file_present": False, "token_file_bytes": 0,
+        "access_token_env_set": False, "usable": False, "source": None, "expires_at": None,
+        "reason": "no token found",
+    })
+    called = {}
+
+    def fake_replay(store, spec, cfg, settings=None):
+        called["replay"] = True
+        return ReplayResult(
+            sessions=[end.isoformat()],
+            coverage=store.coverage_rows(["AAA", "BBB"], cfg.start_date, cfg.end_date, include_futures=True),
+        )
+
+    monkeypatch.setattr("app.backtest.cli.replay", fake_replay)
+    rc = main(["--source", "auto", "--days", "5", "--end-date", end.isoformat(),
+               "--symbols", "AAA,BBB", "--cache-dir", str(cfg.cache_dir),
+               "--out-dir", str(cfg.out_dir)])
+    assert rc == 0 and called.get("replay") is True
+    text = (cfg.out_dir / "summary.txt").read_text()
+    assert "tried and failed" in text
+    assert "UpstoxRateLimitError" in text
+
+
+def test_stock_futures_fetched_only_with_refetch_missing():
+    from app.backtest.fetch import stock_symbols_to_fetch
+
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=5, symbols=("AAA",))
+    store.fut_5m.pop("AAA")
+    cfg = BacktestConfig(days=5, end_date=end, symbols=["AAA"], source="upstox")
+    assert stock_symbols_to_fetch(cfg, store, ["AAA"]) == []
+    cfg.refetch_missing = True
+    assert stock_symbols_to_fetch(cfg, store, ["AAA"]) == ["AAA"]
+    store.fut_5m["AAA"] = store.equity_5m["AAA"]
+    assert stock_symbols_to_fetch(cfg, store, ["AAA"]) == []
+
+
+def test_mock_cache_does_not_replace_upstox_cache(tmp_path, monkeypatch):
+    from app.backtest.cli import main
+    from app.backtest.fetch import cache_covers, cache_dir_for
+    from app.config import Settings
+
+    root = tmp_path / "backtest_cache"
+    root.mkdir()
+    marker = root / "store.pkl"
+    marker.write_bytes(b"REAL")
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=5, symbols=("AAA",))
+    store.meta["source"] = "mock"
+    cfg = BacktestConfig(days=5, end_date=end, symbols=["AAA"], source="mock", cache_dir=root)
+    assert cache_dir_for(cfg) == root / "mock"
+    store.save(cache_dir_for(cfg))
+    assert marker.read_bytes() == b"REAL"
+    assert cache_covers(BarStore.load(root / "mock"), cfg)
+    up = BacktestConfig(days=5, end_date=end, symbols=["AAA"], source="upstox", cache_dir=root)
+    assert cache_covers(BarStore.load(root / "mock"), up) is False
+    auto = BacktestConfig(days=5, end_date=end, symbols=["AAA"], source="auto", cache_dir=root)
+    assert cache_covers(BarStore.load(root / "mock"), auto) is False
+
+    store.save(root)  # a mock-sourced file sitting where Upstox would live
+    monkeypatch.setattr("app.backtest.cli.get_settings", lambda: Settings(DATA_MODE="mock", BACKGROUND_REFRESH=False))
+    monkeypatch.setattr("app.backtest.cli.credential_status", lambda _s: {
+        "env_file_present": False, "token_file_present": False, "token_file_bytes": 0,
+        "access_token_env_set": False, "usable": False, "source": None, "expires_at": None,
+        "reason": "no token found",
+    })
+    rc = main(["--source", "auto", "--days", "5", "--end-date", end.isoformat(),
+               "--symbols", "AAA", "--cache-dir", str(root), "--out-dir", str(tmp_path / "out")])
+    assert rc == 2
+    assert BarStore.load(root).meta["source"] == "mock"
+
+
+def test_replay_logs_session_and_bar_progress(caplog, spec):
+    import logging
+    caplog.set_level(logging.INFO, logger="app.backtest.replay")
+    end = date(2026, 11, 27)
+    store = make_store(end=end, sessions=2, symbols=("AAA",))
+    cfg = BacktestConfig(days=1, end_date=end, symbols=["AAA"])
+    replay(store, spec, cfg)
+    assert "replay session" in caplog.text
+    assert "(1/1)" in caplog.text
+    assert "elapsed=" in caplog.text and "eta=" in caplog.text
+    assert "bar 1/" in caplog.text
+
+
+def test_near_entries_stop_at_first_failure_and_mark_contract_skipped():
+    from app.backtest.gates import FUNNEL_ORDER
+    from app.backtest.report import passed_gates_before_failure
+
+    flags = {k: True for k in FUNNEL_ORDER}
+    flags["time"] = False
+    flags["triggers"] = False
+    flags["candle"] = False
+    stopped = passed_gates_before_failure(flags, "time")
+    assert stopped == ["bias", "ban", "results", "limits", "loss"]
+    assert "skipped" not in stopped
+    assert "nifty" not in stopped
+    # Contract is last. When the walk reaches it, the label is skipped, not "contract".
+    labelled = passed_gates_before_failure({k: True for k in FUNNEL_ORDER}, "after-contract")
+    assert labelled[-1] == "skipped"
+    assert "contract" not in labelled

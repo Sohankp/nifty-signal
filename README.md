@@ -541,27 +541,27 @@ From the repo root, with a valid Upstox token already in `var/upstox_token.json`
 python scripts/backtest.py --days 22
 ```
 
-Stop the live app during the first download. The live process and this download share the Upstox rate budget; a shared budget is what dropped sector series on the first real run.
+Stop the live app during the first download. The live process and this download do not share a rate limiter, so they share the Upstox budget unless you cap this process with `--max-rps` and `--concurrency`. A shared budget is what dropped sector series on the first real run.
 
-That window ends at the last weekday strictly before today (Asia/Kolkata). Bars are cached in `var/backtest_cache/`. A **complete** cache makes zero API calls on a rerun. A partial cache is not treated as complete: the next run downloads only the missing series (with backoff on empty or failed responses). If a previous run left holes, fill them explicitly with:
+That window ends at the last weekday strictly before today (Asia/Kolkata). Upstox bars are cached in `var/backtest_cache/` (warmup start, replay start and replay end are stored in the cache meta and must cover the request). Mock runs write to `var/backtest_cache/mock/` and do not replace that cache. A cache whose source does not match the request is ignored, and `--source auto` never adopts a mock cache. A **complete** cache (the stored window covers the request, and each required series has bars on most replay weekdays) makes zero API calls on a rerun, including when the token is missing or expired. A series that was tried and failed is recorded and does not lock the cache; it is retried only with `--refetch-missing` or `--force-fetch`. Moving the end date extends the series instead of re-downloading the whole window. If a previous run left holes, fill them explicitly with:
 
 ```bash
 python scripts/backtest.py --days 22 --refetch-missing
 ```
 
-`--refetch-missing` also fills stock-futures series, which feed `oi_buildup_futures` but do not by themselves mark the cache incomplete. Reports land in `var/backtest_out/`:
+`--refetch-missing` is also what downloads stock-futures series (`oi_buildup_futures`). They are not fetched on a normal run. Reports land in `var/backtest_out/`:
 
-- `summary.txt` — starts with a **DATA COMPLETENESS** section (missing series and the strategies they affect), then fire-rates, an entry-gate funnel, Entry Possible frequency and win rates, a trigger-relaxed bucket, breakdowns by time of day and direction, and a per-strategy table with ATR win rate, percent-rule win rate, and average MFE/MAE. Excluded sessions (weekends, and days with fewer than `--min-session-bars` five-minute bars; a normal session has 75, which drops Diwali Muhurat) are listed with the reason.
+- `summary.txt` — starts with a **DATA COMPLETENESS** section (per-series session coverage, thin series such as a futures frame that only has one day, tried-and-failed series, and the strategies they affect), then fire-rates, an entry-gate funnel, Entry Possible frequency and win rates, a bucket for bars with exactly one entry trigger that fired on that bar, breakdowns by time of day and direction, and a per-strategy table with ATR win rate, percent-rule win rate, and average MFE/MAE. Excluded sessions (weekends, and days with fewer than `--min-session-bars` five-minute bars; a normal session has 75, which drops Diwali Muhurat) are listed with the reason. An excluded day is not replayed, but its daily bar stays in the history, so the next session's PDH/PDL, CPR and gap still treat it as the previous day, the same way the live app does.
 - `trades_entry.csv` — one row per de-duplicated Entry Possible trade, graded on the underlying (signal-bar close, next-open sensitivity, ATR and percent races, +15/+30/+60m, 15:15, MFE/MAE). `contract_check` is `skipped`.
-- `trades_except_triggers.csv` — the same grading for bars that cleared every gate except the entry-trigger count
-- `near_entries.csv` — every bar that passed the entry-bias rule and then failed a later gate, with the first gate that failed
+- `trades_except_triggers.csv` — the same grading for bars whose only miss is the trigger count: exactly one entry trigger, and it fired on that bar
+- `near_entries.csv` — every bar that passed the entry-bias rule and then failed a later gate, with the first gate that failed. `passed_gates` stops at that failure. The contract check is `skipped`, not passed.
 - `trades_strategy.csv` — one row per de-duplicated individual strategy fire
 - `bars.csv` — every evaluated symbol-bar
 - `config.json` — the exact grading knobs used
 
-Useful flags: `--end-date YYYY-MM-DD`, `--symbols RELIANCE,TCS`, `--atr-target 1.0 --atr-stop 1.0`, `--pct-target 0.5 --pct-stop 0.3`, `--cooldown-bars 0`, `--min-session-bars 60`, `--source mock` (offline, uses the synthetic provider), `--force-fetch` (ignore the cache and download everything again), `--refetch-missing` (download only what the cache lacks). A first Upstox run downloads about two months of 5m bars (replay plus warm-up) and about a year of daily bars, and respects the existing client rate limiter and the 1-month-per-call 5m cap. `var/` is gitignored.
+Useful flags: `--end-date YYYY-MM-DD`, `--symbols RELIANCE,TCS`, `--atr-target 1.0 --atr-stop 1.0`, `--pct-target 0.5 --pct-stop 0.3`, `--cooldown-bars 0`, `--min-session-bars 60`, `--max-rps 2 --concurrency 2`, `--source mock` (offline, uses the synthetic provider and its own cache folder), `--force-fetch` (ignore the cache and download everything again), `--refetch-missing` (download only what the cache lacks, including stock futures and previously failed series). A first Upstox run downloads about two months of 5m bars (replay plus warm-up) and about a year of daily bars, and respects the existing client rate limiter and the 1-month-per-call 5m cap. Empty monthly chunks are logged instead of being merged in silence. `var/` is gitignored.
 
-Without a usable token the command exits with instructions instead of inventing results. A complete cache still runs with no token.
+Without a usable token, and without an Upstox cache that covers the window, the command exits with instructions instead of inventing results. A covering Upstox cache still runs with no token.
 
 ## Project structure
 ```
