@@ -49,6 +49,15 @@ class BacktestConfig:
 
     symbols: Optional[Sequence[str]] = None   # None = all constituents
     force_fetch: bool = False                 # ignore cache and hit the API again
+    # Download series the cache does not have, and leave series that are already there.
+    refetch_missing: bool = False
+    # Drop sessions shorter than this. A normal cash session is 75 five-minute bars.
+    min_session_bars: int = 60
+    # Extra process-local download cap. 0 leaves the client's own limiter alone.
+    # The live app's limiter does not span processes, so a backtest can still
+    # share the Upstox budget with a running app unless these are set.
+    max_rps: float = 0.0
+    concurrency: int = 0
 
     @property
     def start_date(self) -> date:

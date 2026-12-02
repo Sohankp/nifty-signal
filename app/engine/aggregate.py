@@ -98,7 +98,8 @@ def pick_contract(sym_data, spot: float, side: str, structure: str, d: date, ep:
 
 def entry_decision(sym: str, signals: List[StrategySignal], bias: BiasSummary, c: InstrumentCtx, snap,
                    spec: Spec, nifty_state: str, ledger: PaperLedger, walls: Optional[dict],
-                   entry_rule: ColorRule = STRICT_RULE) -> EntryDecision:
+                   entry_rule: ColorRule = STRICT_RULE, *,
+                   require_liquid_contract: bool = True) -> EntryDecision:
     ep = spec.entry
     checks: List[GateCheck] = []
 
@@ -156,7 +157,12 @@ def entry_decision(sym: str, signals: List[StrategySignal], bias: BiasSummary, c
     structure = "SPREAD" if (ivr is not None and ivr > iv["spread_if_iv_rank_above"]) else "SINGLE_LEG"
     contract = None
     pre_ok = all(cg.passed for cg in checks)
-    if side is not None and pre_ok:
+    # Default True is the live app: a liquid contract is required. The backtest passes False
+    # because historical option chains are not available. No other gate changes.
+    if not require_liquid_contract:
+        chk("liquid contract", True,
+            "skipped (backtest: no historical option chain; live Entry Possible still requires a liquid contract)")
+    elif side is not None and pre_ok:
         atr_d = float(c.ind("D", "atr", 14).iloc[-1])
         contract, why = pick_contract(snap.symbols[sym], float(last["close"]), side, structure, d, ep, atr_d, walls)
         chk("liquid contract", contract is not None, why)

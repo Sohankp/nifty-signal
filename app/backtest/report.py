@@ -8,8 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
-from ..market_calendar import IST
+from ..market_calendar import BARS_PER_SESSION, IST
 from .config import BacktestConfig
+from .gates import FUNNEL_LABELS, FUNNEL_ORDER, funnel_counts
 from .grade import TradeGrade, win_rate
 from .replay import BarRecord, ReplayResult
 
@@ -65,15 +66,107 @@ def _outcome_block(trades: List[TradeGrade], label: str, field: str) -> List[str
     return lines
 
 
+def _completeness_lines(result: ReplayResult) -> List[str]:
+    rows = list(getattr(result, "coverage", []) or [])
+    lines = ["DATA COMPLETENESS"]
+    if not rows:
+        gaps = list(getattr(result, "data_gaps", []) or [])
+        if not gaps:
+            lines.append("  no coverage rows were recorded for this run.")
+            return lines
+        lines.append(f"  {len(gaps)} series still missing after this run:")
+        for g in gaps:
+            strat = ", ".join(g.strategies) if g.strategies else "no strategy reads this series"
+            lines.append(f"  - {g.kind} {g.name}: {g.note} [{strat}]")
+        return lines
+    total = max((r.total for r in rows if r.kind.endswith("_5m") or r.kind == "vix_5m" or r.kind == "nifty_5m"), default=0)
+    lines.append(f"  replay weekdays checked: {total}")
+    from collections import defaultdict
+    grouped: Dict[str, list] = defaultdict(list)
+    for row in rows:
+        grouped[row.kind].append(row)
+    affected = []
+    for kind, items in grouped.items():
+        ok = [r for r in items if r.adequate and not r.failed_reason]
+        thin = [r for r in items if not r.adequate and not r.failed_reason]
+        failed = [r for r in items if r.failed_reason]
+        if ok:
+            lines.append(f"  {kind}: {len(ok)} series cover the window")
+        for r in thin[:8]:
+            unit = "daily rows" if "daily" in r.kind else "sessions"
+            strat = ", ".join(r.strategies) if r.strategies else "no strategy reads this series"
+            lines.append(f"  - {r.kind} {r.name}: {r.hit}/{r.total} {unit}; {r.note} [{strat}]")
+            for s in r.strategies:
+                if s not in affected:
+                    affected.append(s)
+        if len(thin) > 8:
+            lines.append(f"  - {kind}: {len(thin) - 8} more series are short of most sessions")
+            for r in thin[8:]:
+                for s in r.strategies:
+                    if s not in affected:
+                        affected.append(s)
+        for r in failed:
+            lines.append(f"  - {r.kind} {r.name}: tried and failed ({r.failed_reason}); "
+                         "not retried unless --refetch-missing or --force-fetch")
+            for s in r.strategies:
+                if s not in affected:
+                    affected.append(s)
+    if affected:
+        lines.append("  strategies affected: " + ", ".join(affected))
+    elif any(not r.adequate or r.failed_reason for r in rows):
+        lines.append("  strategies affected: none (see the notes above for gates that change)")
+    else:
+        lines.append("  required series cover most replay weekdays. "
+                     "A 5m series needs bars on more than half of those weekdays; "
+                     "a non-empty frame from a single session does not count.")
+    if any(r.failed_reason for r in rows):
+        lines.append("  Tried-and-failed series stay recorded and do not block an offline rerun.")
+    return lines
+
+
+def _funnel_lines(result: ReplayResult) -> List[str]:
+    lines = ["Entry gate funnel (bars that passed the entry-bias rule)"]
+    if result.contract_check_skipped:
+        lines.append("  Liquid-contract check: skipped (backtest only; the live app still "
+                     "requires a liquid contract).")
+    lines.append(f"  {'stage':<28} {'reached':>8} {'passed':>8} {'failed here':>12}")
+    for key, reached, passed, failed in funnel_counts(result.bars):
+        lines.append(f"  {FUNNEL_LABELS.get(key, key):<28} {reached:>8} {passed:>8} {failed:>12}")
+    n_bias = sum(1 for b in result.bars if b.entry_bias_passed)
+    n_near = sum(1 for b in result.bars if b.entry_bias_passed and b.first_failed_gate)
+    lines.append(f"  entry-bias bars = {n_bias}; near misses = {n_near}; "
+                 f"de-duplicated entries = {len(result.entry_trades)}")
+    return lines
+
+
+def _per_strategy_table(sids: List[str], by_sid: Dict[str, List[TradeGrade]]) -> List[str]:
+    lines = ["Per-strategy win rate (underlying; scratches excluded from the win rate) and average MFE/MAE"]
+    lines.append(f"  {'strategy':<28} {'fires':>6} {'ATR win':>10} {'% win':>10} {'avg MFE%':>10} {'avg MAE%':>10}")
+    for sid in sids:
+        trades = by_sid.get(sid, [])
+        wr_atr = win_rate([t.outcome_atr for t in trades], False)
+        wr_pct = win_rate([t.outcome_pct for t in trades], False)
+        lines.append(
+            f"  {sid:<28} {len(trades):>6} {_fmt(wr_atr, 'rate'):>10} {_fmt(wr_pct, 'rate'):>10} "
+            f"{_fmt(_avg(t.mfe_pct for t in trades), 'pct_pts'):>10} "
+            f"{_fmt(_avg(t.mae_pct for t in trades), 'pct_pts'):>10}"
+        )
+    return lines
+
+
 def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] = None) -> str:
     lines: List[str] = []
     lines.append("Nifty signal app — one-month backtest")
     lines.append(f"Generated {datetime.now(IST).strftime('%Y-%m-%d %H:%M %Z')}")
     lines.append("")
+    lines.extend(_completeness_lines(result))
+    lines.append("")
     lines.append("This report grades the *underlying* price only. Option P&L is not computed "
                  "(no historical option premiums were used).")
     lines.append("option_chain_walls_pcr is always NA in this backtest (\"no historical data\"); "
                  "chains were never synthesized.")
+    lines.append("Liquid-contract check: skipped (backtest only). Every other Entry Possible gate "
+                 "is the live gate. The live app still requires a liquid contract.")
     lines.append("The live PaperLedger is never incremented (same as the running app), so daily "
                  "entry/loss caps do not bind.")
     lines.append("")
@@ -81,6 +174,16 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
     lines.append(f"  replay sessions requested: {cfg.days} ending {cfg.end_date.isoformat()} "
                  f"(first weekday {cfg.start_date.isoformat()})")
     lines.append(f"  sessions actually replayed: {len(result.sessions)} -> {', '.join(result.sessions)}")
+    lines.append(f"  Excluded (weekend dates, and sessions with fewer than {cfg.min_session_bars} "
+                 f"five-minute bars; a normal session has {BARS_PER_SESSION}, so a one-hour "
+                 f"Diwali Muhurat session is dropped). An excluded day's daily bar still sits in "
+                 f"the history, so the next session's PDH/PDL, CPR and gap use it as the previous "
+                 f"day, the same way the live app does:")
+    if result.excluded:
+        for d, why in result.excluded:
+            lines.append(f"    {d}: {why}")
+    else:
+        lines.append("    none")
     lines.append(f"  bars evaluated: close times {cfg.bar_from.strftime('%H:%M')}–"
                  f"{cfg.bar_to.strftime('%H:%M')} IST; flat at {cfg.exit_time.strftime('%H:%M')}; "
                  f"no overnight holds")
@@ -119,6 +222,9 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
         )
     lines.append("")
 
+    lines.extend(_funnel_lines(result))
+    lines.append("")
+
     # Entry Possible frequency
     lines.append("Entry Possible frequency")
     raw_true = sum(1 for r in result.bars if r.entry_possible)
@@ -140,6 +246,17 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
                          ("outcome_atr_next_open", "ATR race (entry at next-bar open, sensitivity)"),
                          ("outcome_pct_next_open", "Percent race (entry at next-bar open, sensitivity)")):
         lines.extend("  " + x if i else x for i, x in enumerate(_outcome_block(result.entry_trades, label, field)))
+    lines.append("")
+
+    lines.append("Trigger-relaxed bucket (exactly one entry trigger, and it fired on this bar)")
+    lines.append("  The count gate needs two triggers. These bars passed every other gate, "
+                 "including candle strength, so that single trigger was on this bar. "
+                 "They are not Entry Possible.")
+    lines.append(f"  de-duplicated bars graded = {len(result.trigger_relaxed_trades)}")
+    for field, label in (("outcome_atr", "ATR race (entry at signal-bar close)"),
+                         ("outcome_pct", "Percent race (entry at signal-bar close)")):
+        lines.extend("  " + x if i else x for i, x in enumerate(
+            _outcome_block(result.trigger_relaxed_trades, label, field)))
     lines.append("")
 
     # By direction
@@ -169,11 +286,13 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
     lines.append("")
 
     # Per-strategy graded fires
-    lines.append("Individual strategy fires (de-duplicated runs / trigger starts), ATR race")
     by_sid: Dict[str, List[TradeGrade]] = defaultdict(list)
     for t in result.strategy_trades:
         sid = t.kind.split(":", 1)[-1]
         by_sid[sid].append(t)
+    lines.extend(_per_strategy_table(sids, by_sid))
+    lines.append("")
+    lines.append("Individual strategy fires (de-duplicated runs / trigger starts), ATR race")
     ranked = []
     for sid in sids:
         trades = by_sid.get(sid, [])
@@ -191,7 +310,8 @@ def summarize(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] =
             "outcome_atr",
         ))
     lines.append("")
-    lines.append("Files: trades_entry.csv, trades_strategy.csv, bars.csv, summary.txt, config.json")
+    lines.append("Files: trades_entry.csv, trades_except_triggers.csv, trades_strategy.csv, "
+                 "near_entries.csv, bars.csv, summary.txt, config.json")
     return "\n".join(lines) + "\n"
 
 
@@ -223,11 +343,55 @@ def write_bar_csv(path: Path, bars: List[BarRecord]) -> None:
             })
 
 
+def passed_gates_before_failure(gates: dict, first_failed: str, *, contract_skipped: bool = True) -> List[str]:
+    """Gates that passed before the first failure.
+
+    Later gates are not listed, even if their own check passed. The contract
+    check is recorded as ``skipped`` when the backtest did not require one.
+    """
+    out: List[str] = []
+    for key in FUNNEL_ORDER:
+        if key == first_failed:
+            break
+        if not gates.get(key):
+            continue
+        if key == "contract" and contract_skipped:
+            out.append("skipped")
+        else:
+            out.append(key)
+    return out
+
+
+def write_near_csv(path: Path, bars: List[BarRecord]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["session_date", "as_of", "symbol", "side", "color", "first_failed_gate",
+              "detail", "passed_gates"]
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in bars:
+            if not r.entry_bias_passed or not r.first_failed_gate:
+                continue
+            passed = passed_gates_before_failure(r.gates, r.first_failed_gate, contract_skipped=True)
+            w.writerow({
+                "session_date": r.session_date,
+                "as_of": r.as_of,
+                "symbol": r.symbol,
+                "side": r.bias_side,
+                "color": r.color,
+                "first_failed_gate": r.first_failed_gate,
+                "detail": r.first_failed_detail,
+                "passed_gates": ",".join(passed),
+            })
+
+
 def write_reports(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dict] = None) -> Path:
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     _write_csv(out / "trades_entry.csv", result.entry_trades)
+    _write_csv(out / "trades_except_triggers.csv", result.trigger_relaxed_trades)
     _write_csv(out / "trades_strategy.csv", result.strategy_trades)
+    write_near_csv(out / "near_entries.csv", result.bars)
     write_bar_csv(out / "bars.csv", result.bars)
     text = summarize(result, cfg, extra)
     (out / "summary.txt").write_text(text)
@@ -236,6 +400,8 @@ def write_reports(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dic
         "end_date": cfg.end_date.isoformat(),
         "start_date": cfg.start_date.isoformat(),
         "sessions_replayed": result.sessions,
+        "excluded_sessions": [{"date": d, "reason": why} for d, why in result.excluded],
+        "min_session_bars": cfg.min_session_bars,
         "atr_target": cfg.atr_target,
         "atr_stop": cfg.atr_stop,
         "pct_target": cfg.pct_target,
@@ -243,7 +409,9 @@ def write_reports(result: ReplayResult, cfg: BacktestConfig, extra: Optional[dic
         "exit_time": cfg.exit_time.strftime("%H:%M"),
         "cooldown_bars": cfg.cooldown_bars,
         "same_bar_policy": cfg.same_bar_policy,
-        "note": "Option P&L was not computed. option_chain_walls_pcr is NA (no historical data).",
+        "contract_check": "skipped" if result.contract_check_skipped else "required",
+        "note": ("Option P&L was not computed. option_chain_walls_pcr is NA (no historical data). "
+                 "The liquid-contract check was skipped; the live app still requires a liquid contract."),
         "extra": extra or {},
     }
     (out / "config.json").write_text(json.dumps(cfg_dump, indent=2) + "\n")
